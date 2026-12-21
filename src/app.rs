@@ -5680,6 +5680,7 @@ impl App {
             KeyCode::Char('q') | KeyCode::Char('Q') => self.should_quit = true,
             KeyCode::Char('~') | KeyCode::F(1) => self.show_help = true,
             KeyCode::Esc => self.escape_action(),
+            KeyCode::Char('k') if ctrl => self.open_command_palette(),
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
             KeyCode::Char(c) if ('1'..='9').contains(&c) => {
@@ -5778,7 +5779,6 @@ impl App {
             KeyCode::Char('L') => self.open_log_modal(),
             KeyCode::Char('H') => self.open_recent_modal(),
             KeyCode::Char('T') => self.open_outline_modal(),
-            KeyCode::Char('k') if ctrl => self.open_command_palette(),
             _ => {}
         }
     }
