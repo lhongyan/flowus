@@ -46,7 +46,10 @@ flowus status        # 查看配置与诊断
 flowus --token YOUR_TOKEN
 flowus --page <page_id|url>
 flowus --result-file /tmp/selection.json
+flowus --pick-on-enter --result-file /tmp/selection.json
 ```
+
+`--pick-on-enter` 会在文件（页面）上按 `Enter` 时以选中结果退出，供 Neovim 等外部调用方打开页面。
 
 ## 配置
 

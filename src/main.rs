@@ -22,7 +22,8 @@ fn print_help() {
 
 用法:
   flowus [--token TOKEN] [--base-url URL]       启动 TUI
-  flowus [--page ID/URL] [--result-file PATH]   启动 TUI 并可定位页面/退出时写入选中页面 JSON
+  flowus [--page ID/URL] [--result-file PATH] [--pick-on-enter]
+                                                   启动 TUI、定位页面、退出写入选中页面 JSON；Enter 打开文件即退出
   flowus auth                                   交互式保存 API Token
   flowus whoami                                 验证 Token 并显示身份/权限
   flowus status [--json] [--offline]            显示配置、缓存、备份、编辑器和远端连通性诊断
@@ -424,6 +425,7 @@ fn main() {
     let mut base_file: Option<String> = None;
     let mut new_file: Option<String> = None;
     let mut content_check = false;
+    let mut pick_on_enter = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -446,6 +448,7 @@ fn main() {
             "--json" => json_flag = true,
             "--offline" => offline_flag = true,
             "--content" => content_check = true,
+            "--pick-on-enter" => pick_on_enter = true,
             "--page" | "--open-page" => {
                 i += 1;
                 if i >= args.len() {
@@ -990,7 +993,7 @@ fn main() {
                     .ok()
                     .filter(|s| !s.trim().is_empty())
             });
-            if let Err(e) = tui::run(api, start, result) {
+            if let Err(e) = tui::run(api, start, result, pick_on_enter) {
                 eprintln!("{}", e);
                 std::process::exit(1);
             }

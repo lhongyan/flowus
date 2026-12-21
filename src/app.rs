@@ -624,6 +624,8 @@ pub struct App {
     pub log_modal: Option<LogModal>,
     pub tabs: Vec<TabState>,
     pub active_tab: usize,
+    pub pick_on_enter: bool,
+    pub picked: bool,
     pub mouse: MouseAreas,
     last_click: Option<(u16, u16, Instant)>,
     pub recent: Vec<crate::cache::RecentEntry>,
@@ -832,6 +834,8 @@ impl App {
             log_modal: None,
             tabs: Vec::new(),
             active_tab: 0,
+            pick_on_enter: false,
+            picked: false,
             mouse: MouseAreas::default(),
             last_click: None,
             recent: crate::cache::load_recent(),
@@ -4804,10 +4808,18 @@ impl App {
                 self.reveal_in_parent(&item.id);
             } else if can_enter(&item) {
                 self.enter_folder(item);
+            } else if self.pick_on_enter {
+                self.picked = true;
+                self.should_quit = true;
+                self.set_status(format!("已选择页面: {}，返回编辑器…", item.title));
             } else {
                 self.set_status("当前是文件（页面）：在第三列预览窗格查看；Enter/l 仅进入目录");
             }
         }
+    }
+
+    pub fn set_pick_on_enter(&mut self, enabled: bool) {
+        self.pick_on_enter = enabled;
     }
 
     pub fn open_initial_page(&mut self, target: &str) {
@@ -4885,6 +4897,7 @@ impl App {
                 "path": full_path,
                 "parent_id": item.parent_id,
                 "page_type": item.page_type,
+                "action": if self.picked { "open" } else { "close" },
             })
         } else {
             serde_json::Value::Null

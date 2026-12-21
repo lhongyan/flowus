@@ -35,6 +35,7 @@ pub fn run(
     api: Arc<FlowUsApi>,
     start_page: Option<String>,
     result_file: Option<String>,
+    pick_on_enter: bool,
 ) -> Result<(), String> {
     enable_raw_mode().map_err(|e| format!("无法启用终端 raw 模式: {}", e))?;
     let mut stdout = io::stdout();
@@ -53,6 +54,7 @@ pub fn run(
     let _ = terminal.clear();
 
     let mut app = App::new(api);
+    app.set_pick_on_enter(pick_on_enter);
     if let Some(target) = start_page.as_deref() {
         app.open_initial_page(target);
     }
