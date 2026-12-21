@@ -5778,7 +5778,7 @@ impl App {
             KeyCode::Char('L') => self.open_log_modal(),
             KeyCode::Char('H') => self.open_recent_modal(),
             KeyCode::Char('T') => self.open_outline_modal(),
-            KeyCode::Char(':') => self.open_command_palette(),
+            KeyCode::Char('k') if ctrl => self.open_command_palette(),
             _ => {}
         }
     }
@@ -5847,6 +5847,7 @@ impl App {
                 self.set_status("返回列表");
             }
             KeyCode::Char('F') => self.enter_full_preview(),
+            KeyCode::Char('k') if ctrl => self.open_command_palette(),
             KeyCode::Char('j') | KeyCode::Down => self.scroll_preview(1),
             KeyCode::Char('k') | KeyCode::Up => self.scroll_preview(-1),
             KeyCode::Char('J') => self.scroll_preview(5),
@@ -5887,7 +5888,6 @@ impl App {
             KeyCode::Char('L') => self.open_log_modal(),
             KeyCode::Char('H') => self.open_recent_modal(),
             KeyCode::Char('T') => self.open_outline_modal(),
-            KeyCode::Char(':') => self.open_command_palette(),
             _ => {}
         }
     }
