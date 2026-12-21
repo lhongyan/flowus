@@ -50,6 +50,7 @@ flowus --pick-on-enter --result-file /tmp/selection.json
 ```
 
 `--pick-on-enter` 会在文件（页面）上按 `Enter` 时以选中结果退出，供 Neovim 等外部调用方打开页面。
+`--esc-exits` 允许在清理完选择/过滤/搜索/预览焦点后，再按一次 `Esc` 退出。
 
 ## 配置
 

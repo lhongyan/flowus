@@ -625,6 +625,7 @@ pub struct App {
     pub tabs: Vec<TabState>,
     pub active_tab: usize,
     pub pick_on_enter: bool,
+    pub esc_exits: bool,
     pub picked: bool,
     pub mouse: MouseAreas,
     last_click: Option<(u16, u16, Instant)>,
@@ -835,6 +836,7 @@ impl App {
             tabs: Vec::new(),
             active_tab: 0,
             pick_on_enter: false,
+            esc_exits: false,
             picked: false,
             mouse: MouseAreas::default(),
             last_click: None,
@@ -4286,6 +4288,11 @@ impl App {
         if self.focus == Focus::Preview {
             self.focus = Focus::List;
             self.preview.dirty = true;
+            return;
+        }
+        if self.esc_exits {
+            self.should_quit = true;
+            self.set_status("退出 FlowUs");
         }
     }
 
@@ -4820,6 +4827,10 @@ impl App {
 
     pub fn set_pick_on_enter(&mut self, enabled: bool) {
         self.pick_on_enter = enabled;
+    }
+
+    pub fn set_esc_exits(&mut self, enabled: bool) {
+        self.esc_exits = enabled;
     }
 
     pub fn open_initial_page(&mut self, target: &str) {
