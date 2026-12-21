@@ -1,0 +1,25 @@
+# Rust build output
+/target/
+
+# Cargo local registry mirror config
+/.cargo/
+
+# Editor / OS
+*.swp
+*.swo
+*.swn
+*~
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Agent / local
+.claude/
+.kimi-code/
+.superpowers/
+
+# Logs / temp
+*.log
+*.tmp
+*.bak
