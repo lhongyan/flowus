@@ -5955,7 +5955,16 @@ impl App {
                 self.should_quit = true;
                 self.set_status(format!("已选择页面: {}，返回编辑器…", item.title));
             } else {
-                self.set_status("当前是文件（页面）：在第三列预览窗格查看；Enter/l 仅进入目录");
+                // 文件不可继续向下进入：Enter/l/→ 落到第三窗格预览
+                self.focus = Focus::Preview;
+                self.preview.dirty = true;
+                self.ensure_preview_cursor_ready();
+                self.focus_preview_cursor_from_view();
+                if !self.preview.rendered.is_empty() {
+                    self.update_preview_cursor_status();
+                } else {
+                    self.set_status("预览加载中… Esc/Ctrl+p 返回列表");
+                }
             }
         }
     }

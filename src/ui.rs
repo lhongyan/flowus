@@ -1664,7 +1664,7 @@ fn draw_preview(frame: &mut Frame, app: &mut App, area: Rect, full: bool) {
     if inner.height == 0 || inner.width == 0 {
         return;
     }
-    app.mouse.preview = Some(inner);
+    app.mouse.preview = Some(raw_inner);
 
     let width = inner.width as usize;
     app.ensure_preview_rendered(width);
@@ -2519,7 +2519,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         Line::from(Span::styled("导航", Style::default().fg(C_YELLOW).add_modifier(Modifier::BOLD))),
         Line::from("  j/k ↓/↑ 上一项/下一项（列表仅保留这两套选择键）"),
         Line::from("  Ctrl+f / Ctrl+b 预览窗格向下/向上翻一页（列表焦点也可用）"),
-        Line::from("  h/l ←/→ 列表: 上一级/进入目录 · 预览: 左右移动列   Enter/o 进入目录   K/J 滚动预览"),
+        Line::from("  h/l ←/→ 列表: 上一级/进入目录（文件上 l/→ 进预览）· 预览: 左右移动列   K/J 滚动"),
         Line::from("  F 全屏预览   Tab Spot 信息弹窗   T 标题大纲   Ctrl+k 命令面板"),
         Line::from("  Ctrl+p 聚焦预览: j/k 行 · h/l 列 · 0/^/$ · PgUp/PgDn · Ctrl+f/b 翻页 · Esc 返回"),
         Line::from("  预览区: / 页内搜索 · n/N 匹配 · [ / ] 上/下一个标题"),
