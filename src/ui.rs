@@ -12,11 +12,40 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
 const C_HEADER_BG: Color = Color::Rgb(60, 56, 54);
-const C_ROW_ALT: Color = Color::Rgb(46, 43, 41);
 
 fn icon_color(item: &crate::model::PageItem) -> Color {
     let (r, g, b) = icon_rgb(item);
     Color::Rgb(r, g, b)
+}
+
+fn draw_outer_frame(frame: &mut Frame, area: Rect) -> Rect {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(C_GRAY))
+        .style(Style::default().bg(C_BG));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    inner
+}
+
+fn draw_column_separator(frame: &mut Frame, col: Rect, frame_area: Rect) {
+    if col.width == 0 || col.height == 0 {
+        return;
+    }
+    let style = Style::default().fg(C_GRAY).bg(C_BG);
+    let lines: Vec<Line<'static>> = (0..col.height)
+        .map(|_| Line::from(Span::styled("│", style)))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), col);
+    if frame_area.height >= 2 {
+        let x = col.x;
+        let top_y = frame_area.y;
+        let bottom_y = frame_area.y + frame_area.height - 1;
+        let buf = frame.buffer_mut();
+        buf.set_string(x, top_y, "┬", style);
+        buf.set_string(x, bottom_y, "┴", style);
+    }
 }
 
 
@@ -75,8 +104,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             })
             .unwrap_or(false);
     let mut input_rect: Option<Rect> = None;
-    let yazi_columns = app.focus != Focus::FullPreview && main_area.width >= 96;
-    if app.focus == Focus::FullPreview || main_area.width < 64 {
+    let in_unified = app.focus != Focus::FullPreview && main_area.width >= 64;
+    if !in_unified {
         if pane_search {
             let (bar, content) = split_search_bar(main_area);
             input_rect = Some(bar);
@@ -84,83 +113,93 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         } else {
             draw_preview(frame, app, main_area, true);
         }
-    } else if yazi_columns {
-        let w = main_area.width as u32;
-        let (r0, r1, r2) = app.layout_ratio;
-        let total = (r0 as u32 + r1 as u32 + r2 as u32).max(1);
-        let _ = r2;
-        let mut parent_w = ((w * r0 as u32) / total).max(10) as u16;
-        let mut current_w = ((w * r1 as u32) / total).max(14) as u16;
-        let preview_min = 20u16;
-        while parent_w + current_w + preview_min > main_area.width {
-            if current_w > 14 && current_w >= parent_w {
-                current_w -= 1;
-            } else if parent_w > 10 {
-                parent_w -= 1;
-            } else {
-                break;
-            }
-        }
-        if pane_search {
-            let left_w = (parent_w + current_w).min(main_area.width.saturating_sub(16));
-            let left_area = Rect {
-                x: main_area.x,
-                y: main_area.y,
-                width: left_w,
-                height: main_area.height,
-            };
-            let preview_area = Rect {
-                x: main_area.x + left_w,
-                y: main_area.y,
-                width: main_area.width.saturating_sub(left_w),
-                height: main_area.height,
-            };
-            let (bar, list_area) = split_search_bar(left_area);
-            input_rect = Some(bar);
-            draw_list(frame, app, list_area);
-            draw_preview(frame, app, preview_area, false);
-        } else {
-            let cols = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([
-                    Constraint::Length(parent_w),
-                    Constraint::Length(current_w),
-                    Constraint::Min(0),
-                ])
-                .split(main_area);
-            if app.stack.len() >= 2 {
-                draw_parent(frame, app, cols[0]);
-                draw_list(frame, app, cols[1]);
-            } else {
-                draw_list(frame, app, cols[0]);
-                draw_root_subpane(frame, app, cols[1]);
-            }
-            draw_preview(frame, app, cols[2], false);
-        }
     } else {
-        let (r0, r1, r2) = app.layout_ratio;
-        let left_ratio = (r0 as u32 + r1 as u32).max(1);
-        let total = (left_ratio + r2 as u32).max(1);
-        let list_width = ((main_area.width as u32 * left_ratio) / total) as u16;
-        let list_width = list_width
-            .clamp(24, 60)
-            .min(main_area.width.saturating_sub(24));
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Length(list_width),
-                Constraint::Min(0),
-            ])
-            .split(main_area);
-        if pane_search {
-            let left_area = cols[0];
-            let (bar, list_area) = split_search_bar(left_area);
-            input_rect = Some(bar);
-            draw_list(frame, app, list_area);
-        } else {
-            draw_list(frame, app, cols[0]);
+        let inner = draw_outer_frame(frame, main_area);
+        if inner.height > 0 && inner.width > 0 {
+            let yazi_columns = main_area.width >= 96;
+            if yazi_columns {
+                let (r0, r1, r2) = app.layout_ratio;
+                let total = (r0 as u32 + r1 as u32 + r2 as u32).max(1);
+                let available = inner.width.saturating_sub(2);
+                let _ = r2;
+                let mut parent_w = ((available as u32 * r0 as u32) / total).max(10) as u16;
+                let mut current_w = ((available as u32 * r1 as u32) / total).max(14) as u16;
+                let preview_min = 20u16;
+                while parent_w + current_w + preview_min > available {
+                    if current_w > 14 && current_w >= parent_w {
+                        current_w -= 1;
+                    } else if parent_w > 10 {
+                        parent_w -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                if pane_search {
+                    let left_w = (parent_w + current_w).min(available.saturating_sub(16));
+                    let cols = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([
+                            Constraint::Length(left_w),
+                            Constraint::Length(1),
+                            Constraint::Min(0),
+                        ])
+                        .split(inner);
+                    draw_column_separator(frame, cols[1], main_area);
+                    let (bar, list_area) = split_search_bar(cols[0]);
+                    input_rect = Some(bar);
+                    draw_list(frame, app, list_area);
+                    draw_preview(frame, app, cols[2], false);
+                } else {
+                    let cols = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([
+                            Constraint::Length(parent_w),
+                            Constraint::Length(1),
+                            Constraint::Length(current_w),
+                            Constraint::Length(1),
+                            Constraint::Min(0),
+                        ])
+                        .split(inner);
+                    draw_column_separator(frame, cols[1], main_area);
+                    draw_column_separator(frame, cols[3], main_area);
+                    if app.stack.len() >= 2 {
+                        draw_parent(frame, app, cols[0]);
+                        draw_list(frame, app, cols[2]);
+                    } else {
+                        draw_list(frame, app, cols[0]);
+                        draw_root_subpane(frame, app, cols[2]);
+                    }
+                    draw_preview(frame, app, cols[4], false);
+                }
+            } else {
+                let (r0, r1, r2) = app.layout_ratio;
+                let left_ratio = (r0 as u32 + r1 as u32).max(1);
+                let total = (left_ratio + r2 as u32).max(1);
+                let available = inner.width.saturating_sub(1);
+                let list_width = ((available as u32 * left_ratio) / total) as u16;
+                let list_width = list_width
+                    .clamp(24, 60)
+                    .min(available.saturating_sub(24));
+                let cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([
+                        Constraint::Length(list_width),
+                        Constraint::Length(1),
+                        Constraint::Min(0),
+                    ])
+                    .split(inner);
+                draw_column_separator(frame, cols[1], main_area);
+                if pane_search {
+                    let left_area = cols[0];
+                    let (bar, list_area) = split_search_bar(left_area);
+                    input_rect = Some(bar);
+                    draw_list(frame, app, list_area);
+                } else {
+                    draw_list(frame, app, cols[0]);
+                }
+                draw_preview(frame, app, cols[2], false);
+            }
         }
-        draw_preview(frame, app, cols[1], false);
     }
 
     draw_status(frame, app, status_area);
@@ -1088,49 +1127,75 @@ fn draw_topbar(frame: &mut Frame, app: &App, area: Rect) {
     }
     let crumb = crumb_parts.join(" › ");
 
-    let focus_label = match app.focus {
-        Focus::List => "列表",
-        Focus::Preview => "预览",
-        Focus::FullPreview => "全屏预览",
+    let (focus_label, focus_color) = match app.focus {
+        Focus::List => ("列表", C_ORANGE),
+        Focus::Preview => ("预览", C_BLUE),
+        Focus::FullPreview => ("全屏预览", C_PURPLE),
     };
-    let mut right = format!("[{}]", focus_label);
-    if app.is_loading() {
-        right = format!("{} {}", app.spinner_char(), right);
-    }
-    let right_w = display_width(&right) + 2;
-    let avail_left = area.width.saturating_sub(right_w as u16 + 10) as usize;
-    let crumb_trunc = truncate_to_width(&crumb, avail_left.max(4));
+    let badge = format!(" {} ", focus_label);
+    let spinner = if app.is_loading() {
+        format!("{} ", app.spinner_char())
+    } else {
+        String::new()
+    };
 
-    let left_spans = vec![
+    let brand = " FlowUs ";
+    let brand_w = display_width(brand);
+    let right_w = display_width(&spinner) + 1 + display_width(&badge) + 1;
+    let max_crumb = (area.width as usize)
+        .saturating_sub(brand_w + 1)
+        .saturating_sub(right_w)
+        .saturating_sub(1);
+    let crumb_text = format!(" {} ", crumb);
+    let crumb_trunc = truncate_to_width(&crumb_text, max_crumb.max(1));
+    let crumb_w = display_width(&crumb_trunc);
+
+    let mut spans: Vec<Span<'static>> = vec![
         Span::styled(
-            " FlowUs ",
+            brand,
             Style::default()
-                .fg(Color::Rgb(40, 40, 40))
+                .fg(C_BG)
                 .bg(C_ORANGE)
                 .add_modifier(Modifier::BOLD),
         ),
+        Span::styled("", Style::default().fg(C_ORANGE).bg(C_HEADER_BG)),
         Span::styled(
-            format!(" › {}", crumb_trunc),
-            Style::default().fg(C_FG).add_modifier(Modifier::BOLD),
+            crumb_trunc,
+            Style::default()
+                .fg(C_FG)
+                .bg(C_HEADER_BG)
+                .add_modifier(Modifier::BOLD),
         ),
     ];
-    let left_w: usize = left_spans
-        .iter()
-        .map(|s| display_width(&s.content))
-        .sum();
-    let gap = (area.width as usize).saturating_sub(left_w + display_width(&right) + 1);
-    let mut spans = left_spans;
+    let gap = (area.width as usize)
+        .saturating_sub(brand_w + 1 + crumb_w + right_w);
     spans.push(Span::raw(" ".repeat(gap)));
+    if !spinner.is_empty() {
+        spans.push(Span::styled(
+            spinner,
+            Style::default()
+                .fg(C_YELLOW)
+                .bg(C_HEADER_BG)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     spans.push(Span::styled(
-        format!("{} ", right),
-        Style::default().fg(C_YELLOW).add_modifier(Modifier::BOLD),
+        "",
+        Style::default().fg(focus_color).bg(C_HEADER_BG),
     ));
+    spans.push(Span::styled(
+        badge,
+        Style::default()
+            .fg(C_BG)
+            .bg(focus_color)
+            .add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::raw(" "));
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(C_HEADER_BG)),
         area,
     );
 }
-
 fn draw_tabbar(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(
         Block::default().style(Style::default().bg(C_HEADER_BG)),
@@ -1201,13 +1266,7 @@ fn draw_root_subpane(frame: &mut Frame, app: &App, area: Rect) {
     let Some(item) = app.current_item() else {
         return;
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(C_GRAY))
-        .style(Style::default().bg(C_BG));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = area;
     if inner.height == 0 || inner.width == 0 {
         return;
     }
@@ -1253,13 +1312,7 @@ fn draw_parent(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     };
     let mut level = parent.clone();
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(C_GRAY))
-        .style(Style::default().bg(C_BG));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = area;
     if inner.height == 0 || inner.width == 0 {
         return;
     }
@@ -1322,8 +1375,6 @@ fn draw_parent(frame: &mut Frame, app: &mut App, area: Rect) {
         ]);
         let line = if selected {
             line.style(Style::default().bg(C_SELECT_BG))
-        } else if idx % 2 == 1 {
-            line.style(Style::default().bg(C_ROW_ALT))
         } else {
             line
         };
@@ -1367,24 +1418,10 @@ fn highlight_title_spans(text: &str, query: &str, base: Style) -> Vec<Span<'stat
 }
 
 fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
-    let active = app.focus == Focus::List;
-    let border_style = if active {
-        Style::default().fg(C_YELLOW)
-    } else {
-        Style::default().fg(C_GRAY)
-    };
-
     if app.current_level().is_none() {
         return;
     }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(border_style)
-        .style(Style::default().bg(C_BG));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
+    let inner = area;
     if inner.height == 0 || inner.width == 0 {
         return;
     }
@@ -1557,13 +1594,28 @@ fn draw_preview(frame: &mut Frame, app: &mut App, area: Rect, full: bool) {
         Style::default().fg(C_GRAY)
     };
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(border_style)
-        .style(Style::default().bg(C_BG));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let raw_inner = if full {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(border_style)
+            .style(Style::default().bg(C_BG));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    } else {
+        area
+    };
+    let inner = if raw_inner.width > 2 {
+        Rect {
+            x: raw_inner.x + 1,
+            y: raw_inner.y,
+            width: raw_inner.width - 2,
+            height: raw_inner.height,
+        }
+    } else {
+        raw_inner
+    };
 
     if inner.height == 0 || inner.width == 0 {
         return;
@@ -1705,24 +1757,94 @@ fn draw_preview(frame: &mut Frame, app: &mut App, area: Rect, full: bool) {
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    frame.render_widget(
+        Block::default().style(Style::default().bg(C_HEADER_BG)),
+        area,
+    );
+
+    let (mode, mode_color): (&str, Color) = if let Some(inp) = &app.input {
+        match inp.purpose {
+            InputPurpose::Search
+            | InputPurpose::Find
+            | InputPurpose::Filter
+            | InputPurpose::PreviewSearch => ("SEARCH", C_GREEN),
+            _ => ("INPUT", C_YELLOW),
+        }
+    } else if app.visual_select.is_some() || app.preview.visual.is_some() {
+        ("VISUAL", C_PURPLE)
+    } else if app.focus == Focus::Preview || app.focus == Focus::FullPreview {
+        ("PREVIEW", C_BLUE)
+    } else {
+        ("NORMAL", C_BLUE)
+    };
+    let badge = format!(" {} ", mode);
+    let badge_w = display_width(&badge) as usize;
+
     let status = if app.status.is_empty() {
         "就绪".to_string()
     } else {
         app.status.clone()
     };
-    let text = truncate_to_width(&status, area.width.saturating_sub(2) as usize);
-    let style = if app.status_is_error {
-        Style::default().fg(C_RED)
+    let mut right_parts: Vec<String> = Vec::new();
+    if let Some(level) = app.current_level() {
+        if !level.items.is_empty() {
+            right_parts.push(format!("{}/{}", level.selected + 1, level.items.len()));
+        }
+    }
+    if !app.selected_ids.is_empty() {
+        right_parts.push(format!("S {}", app.selected_ids.len()));
+    }
+    if !app.cut_ids.is_empty() {
+        right_parts.push(format!("C {}", app.cut_ids.len()));
+    }
+    if app.tabs.len() > 1 {
+        right_parts.push(format!("T {}/{}", app.active_tab + 1, app.tabs.len()));
+    }
+    let right = right_parts.join("  ");
+    let right_w = if right.is_empty() {
+        0
     } else {
-        Style::default().fg(C_GRAY)
+        display_width(&right) + 2
     };
-    let line = Line::from(vec![
-        Span::styled(" ", style),
-        Span::styled(text, style),
-    ]);
-    frame.render_widget(Paragraph::new(line), area);
-}
+    let status_avail = (area.width as usize)
+        .saturating_sub(badge_w + 1 + 1 + right_w);
+    let status_text = truncate_to_width(&status, status_avail);
+    let status_style = if app.status_is_error {
+        Style::default().fg(C_RED).bg(C_HEADER_BG)
+    } else {
+        Style::default().fg(C_FG).bg(C_HEADER_BG)
+    };
 
+    let mut spans: Vec<Span<'static>> = vec![
+        Span::styled(
+            badge,
+            Style::default()
+                .fg(C_BG)
+                .bg(mode_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("", Style::default().fg(mode_color).bg(C_HEADER_BG)),
+        Span::styled(" ", Style::default().bg(C_HEADER_BG)),
+        Span::styled(status_text.clone(), status_style),
+    ];
+    let used = badge_w + 1 + 1 + display_width(&status_text);
+    let gap = (area.width as usize).saturating_sub(used + right_w);
+    spans.push(Span::raw(" ".repeat(gap)));
+    if !right.is_empty() {
+        spans.push(Span::styled(
+            format!("{} ", right),
+            Style::default().fg(C_GRAY).bg(C_HEADER_BG),
+        ));
+        spans.push(Span::styled(" ", Style::default().bg(C_HEADER_BG)));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(C_HEADER_BG)),
+        area,
+    );
+}
 fn which_key_content(
     app: &App,
 ) -> (&'static str, Vec<(&'static str, Vec<(&'static str, &'static str)>)>) {
