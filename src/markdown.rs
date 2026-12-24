@@ -673,27 +673,107 @@ fn list_depth(line: &str) -> usize {
     }
 }
 
-pub fn render_markdown(markdown: &str, width: usize) -> Vec<Line<'static>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockKind {
+    Paragraph,
+    Heading,
+    Code,
+    Quote,
+    List,
+    Table,
+    Rule,
+    Blank,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LineMeta {
+    pub source_line: Option<usize>,
+    pub logical_line: Option<usize>,
+    pub kind: BlockKind,
+}
+
+impl LineMeta {
+    pub fn other() -> Self {
+        Self {
+            source_line: None,
+            logical_line: None,
+            kind: BlockKind::Other,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RenderedDoc {
+    pub lines: Vec<Line<'static>>,
+    pub meta: Vec<LineMeta>,
+    pub logical_plain: Vec<String>,
+}
+
+impl RenderedDoc {
+    fn push_decoration(&mut self, line: Line<'static>, source_line: Option<usize>, kind: BlockKind) {
+        self.lines.push(line);
+        self.meta.push(LineMeta {
+            source_line,
+            logical_line: None,
+            kind,
+        });
+    }
+
+    fn push_logical(
+        &mut self,
+        lines: Vec<Line<'static>>,
+        plain: String,
+        source_line: usize,
+        kind: BlockKind,
+    ) {
+        let id = self.logical_plain.len();
+        self.logical_plain.push(plain);
+        for line in lines {
+            self.lines.push(line);
+            self.meta.push(LineMeta {
+                source_line: Some(source_line),
+                logical_line: Some(id),
+                kind,
+            });
+        }
+    }
+}
+
+fn spans_plain(spans: &[(String, Style)]) -> String {
+    let mut out = String::new();
+    for (text, _) in spans {
+        out.push_str(text);
+    }
+    out
+}
+
+pub fn render_markdown_doc(markdown: &str, width: usize) -> RenderedDoc {
     let base = Style::default().fg(C_FG);
-    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut doc = RenderedDoc::default();
     let mut in_code = false;
     let mut code_lang = String::new();
     let mut in_block_comment = false;
     let width = width.max(12);
-    let mut iter = markdown.lines().peekable();
+    let source_lines: Vec<&str> = markdown.lines().collect();
+    let mut i = 0usize;
 
-    while let Some(raw) = iter.next() {
+    while i < source_lines.len() {
+        let raw = source_lines[i];
         let line = raw.trim_end_matches('\r');
         if in_code {
             if line.trim_start().starts_with("```") {
                 in_code = false;
                 code_lang.clear();
                 in_block_comment = false;
+                i += 1;
                 continue;
             }
             let spans = highlight_code_line(line, &code_lang, &mut in_block_comment);
             let prefix = vec![prefixed_span("│ ", Style::default().fg(C_GRAY))];
-            out.extend(wrap_spans_to_lines(&spans, width, prefix.clone(), prefix));
+            let wrapped = wrap_spans_to_lines(&spans, width, prefix.clone(), prefix);
+            doc.push_logical(wrapped, line.to_string(), i, BlockKind::Code);
+            i += 1;
             continue;
         }
 
@@ -702,33 +782,71 @@ pub fn render_markdown(markdown: &str, width: usize) -> Vec<Line<'static>> {
             in_code = true;
             code_lang = trimmed.trim_start_matches('`').trim().to_string();
             in_block_comment = false;
+            i += 1;
             continue;
         }
 
         if trimmed.is_empty() {
-            out.push(Line::default());
+            doc.lines.push(Line::default());
+            let id = doc.logical_plain.len();
+            doc.logical_plain.push(String::new());
+            doc.meta.push(LineMeta {
+                source_line: Some(i),
+                logical_line: Some(id),
+                kind: BlockKind::Blank,
+            });
+            i += 1;
             continue;
         }
 
         // Table block
         if trimmed.starts_with('|') && trimmed.ends_with('|') {
-            if let Some(next_raw) = iter.peek() {
+            if let Some(next_raw) = source_lines.get(i + 1) {
                 if is_table_separator(next_raw) {
-                    let sep_line = iter.next().unwrap_or("");
+                    let sep_line = source_lines[i + 1];
                     let sep_cells = split_table_row(sep_line);
                     let aligns = table_alignments(&sep_cells);
                     let mut rows: Vec<Vec<String>> = vec![split_table_row(line)];
-                    while let Some(next_raw) = iter.peek() {
+                    let mut row_src: Vec<usize> = vec![i];
+                    let mut j = i + 2;
+                    while j < source_lines.len() {
+                        let next_raw = source_lines[j];
                         let t = next_raw.trim();
                         if t.starts_with('|') && t.ends_with('|') && !is_table_separator(next_raw) {
-                            let cells = split_table_row(next_raw);
-                            iter.next();
-                            rows.push(cells);
+                            rows.push(split_table_row(next_raw));
+                            row_src.push(j);
+                            j += 1;
                         } else {
                             break;
                         }
                     }
-                    out.extend(render_table(&rows, &aligns, width));
+                    let table_lines = render_table(&rows, &aligns, width);
+                    let mut specs: Vec<(Option<usize>, Option<String>)> = Vec::new();
+                    specs.push((Some(row_src[0]), None));
+                    for (ri, cells) in rows.iter().enumerate() {
+                        specs.push((Some(row_src[ri]), Some(cells.join(" | "))));
+                        if ri == 0 {
+                            specs.push((Some(i + 1), None));
+                        }
+                    }
+                    specs.push((row_src.last().copied(), None));
+                    for (k, tl) in table_lines.into_iter().enumerate() {
+                        let (src, plain) = specs.get(k).cloned().unwrap_or((Some(i), None));
+                        match plain {
+                            Some(plain) => {
+                                let id = doc.logical_plain.len();
+                                doc.logical_plain.push(plain);
+                                doc.lines.push(tl);
+                                doc.meta.push(LineMeta {
+                                    source_line: src,
+                                    logical_line: Some(id),
+                                    kind: BlockKind::Table,
+                                });
+                            }
+                            None => doc.push_decoration(tl, src, BlockKind::Table),
+                        }
+                    }
+                    i = j;
                     continue;
                 }
             }
@@ -756,13 +874,16 @@ pub fn render_markdown(markdown: &str, width: usize) -> Vec<Line<'static>> {
                     st = st.add_modifier(Modifier::UNDERLINED);
                 }
                 let spans = inline_spans(&text, st);
+                let plain = spans_plain(&spans);
                 let pstyle = Style::default().fg(color).add_modifier(Modifier::BOLD);
-                out.extend(wrap_spans_to_lines(
+                let wrapped = wrap_spans_to_lines(
                     &spans,
                     width,
                     vec![prefixed_span("▌ ", pstyle)],
                     vec![prefixed_span("  ", pstyle)],
-                ));
+                );
+                doc.push_logical(wrapped, plain, i, BlockKind::Heading);
+                i += 1;
                 continue;
             }
         }
@@ -774,10 +895,16 @@ pub fn render_markdown(markdown: &str, width: usize) -> Vec<Line<'static>> {
                 || compact.chars().all(|c| c == '*')
                 || compact.chars().all(|c| c == '_'))
         {
-            out.push(Line::from(Span::styled(
-                "─".repeat(width),
-                Style::default().fg(C_GRAY),
-            )));
+            doc.push_logical(
+                vec![Line::from(Span::styled(
+                    "─".repeat(width),
+                    Style::default().fg(C_GRAY),
+                ))],
+                trimmed.to_string(),
+                i,
+                BlockKind::Rule,
+            );
+            i += 1;
             continue;
         }
 
@@ -786,12 +913,15 @@ pub fn render_markdown(markdown: &str, width: usize) -> Vec<Line<'static>> {
             let text = rest.trim_start_matches(' ').to_string();
             let st = base.fg(C_GRAY).add_modifier(Modifier::ITALIC);
             let spans = inline_spans(&text, st);
-            out.extend(wrap_spans_to_lines(
+            let plain = spans_plain(&spans);
+            let wrapped = wrap_spans_to_lines(
                 &spans,
                 width,
                 vec![prefixed_span("▎ ", Style::default().fg(C_GRAY))],
                 vec![prefixed_span("▎ ", Style::default().fg(C_GRAY))],
-            ));
+            );
+            doc.push_logical(wrapped, plain, i, BlockKind::Quote);
+            i += 1;
             continue;
         }
 
@@ -820,17 +950,20 @@ pub fn render_markdown(markdown: &str, width: usize) -> Vec<Line<'static>> {
                     pstyle = Style::default().fg(C_GREEN);
                 }
                 let spans = inline_spans(&rest, base);
+                let plain = spans_plain(&spans);
                 let cont = " ".repeat(prefix.width());
                 let mut first = indent_first.clone();
                 first.push(prefixed_span(&prefix, pstyle));
                 let mut next = indent_cont.clone();
                 next.push(prefixed_span(&cont, pstyle));
-                out.extend(wrap_spans_to_lines(&spans, width, first, next));
+                let wrapped = wrap_spans_to_lines(&spans, width, first, next);
+                doc.push_logical(wrapped, plain, i, BlockKind::List);
                 handled_list = true;
                 break;
             }
         }
         if handled_list {
+            i += 1;
             continue;
         }
 
@@ -842,21 +975,27 @@ pub fn render_markdown(markdown: &str, width: usize) -> Vec<Line<'static>> {
             let prefix = format!("{}. ", num);
             let pstyle = Style::default().fg(C_ORANGE);
             let spans = inline_spans(&rest, base);
+            let plain = format!("{}. {}", num, spans_plain(&spans));
             let cont = " ".repeat(prefix.width());
             let mut first = indent_first;
             first.push(prefixed_span(&prefix, pstyle));
             let mut next = indent_cont;
             next.push(prefixed_span(&cont, pstyle));
-            out.extend(wrap_spans_to_lines(&spans, width, first, next));
+            let wrapped = wrap_spans_to_lines(&spans, width, first, next);
+            doc.push_logical(wrapped, plain, i, BlockKind::List);
+            i += 1;
             continue;
         }
 
         // Paragraph
         let spans = inline_spans(trimmed, base);
-        out.extend(wrap_spans_to_lines(&spans, width, vec![], vec![]));
+        let plain = spans_plain(&spans);
+        let wrapped = wrap_spans_to_lines(&spans, width, vec![], vec![]);
+        doc.push_logical(wrapped, plain, i, BlockKind::Paragraph);
+        i += 1;
     }
 
-    out
+    doc
 }
 
 pub fn line_plain_text(line: &Line<'static>) -> String {
@@ -865,6 +1004,73 @@ pub fn line_plain_text(line: &Line<'static>) -> String {
         out.push_str(&span.content);
     }
     out
+}
+
+fn list_prefix_info(plain: &str) -> (usize, usize) {
+    let mut rest = plain;
+    let mut chars = 0usize;
+    let mut width = 0usize;
+    while let Some(r) = rest.strip_prefix("│ ") {
+        rest = r;
+        chars += 2;
+        width += 2;
+    }
+    for marker in ["• ", "☐ ", "☑ "] {
+        if let Some(r) = rest.strip_prefix(marker) {
+            let _ = r;
+            return (chars + 2, width + 2);
+        }
+    }
+    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 {
+        if let Some(_r) = rest[digits..].strip_prefix(". ") {
+            return (chars + digits + 2, width + digits + 2);
+        }
+    }
+    let spaces = rest.chars().take_while(|c| *c == ' ').count();
+    if spaces > 0 {
+        return (chars + spaces, width + spaces);
+    }
+    (chars, width)
+}
+
+fn rendered_prefix_info(plain: &str, kind: BlockKind) -> (usize, usize) {
+    match kind {
+        BlockKind::Heading => {
+            if plain.starts_with("▌ ") || plain.starts_with("  ") {
+                (2, 2)
+            } else {
+                (0, 0)
+            }
+        }
+        BlockKind::Code => {
+            if plain.starts_with("│ ") {
+                (2, 2)
+            } else {
+                (0, 0)
+            }
+        }
+        BlockKind::Quote => {
+            if plain.starts_with("▎ ") {
+                (2, 2)
+            } else {
+                (0, 0)
+            }
+        }
+        BlockKind::List => list_prefix_info(plain),
+        _ => (0, 0),
+    }
+}
+
+pub fn rendered_line_prefix(line: &Line<'static>, kind: BlockKind) -> (usize, usize) {
+    let plain = line_plain_text(line);
+    rendered_prefix_info(&plain, kind)
+}
+
+pub fn rendered_line_content(line: &Line<'static>, kind: BlockKind) -> String {
+    let plain = line_plain_text(line);
+    let (chars, _) = rendered_prefix_info(&plain, kind);
+    plain.chars().skip(chars).collect()
 }
 
 pub fn strip_render_prefix(input: &str) -> String {

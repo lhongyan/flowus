@@ -1,8 +1,9 @@
-use crate::app::{App, Focus, InputPurpose, LinkKind, LogLevel, ViewKind};
+use crate::app::{App, Focus, InputPurpose, LinkKind, LogLevel, ViewKind, VisualMode, YankStage};
 use crate::model::{format_time, icon_prefix, icon_rgb};
 use crate::markdown::{
-    display_width, line_plain_text, truncate_to_width, C_BG, C_BLUE, C_FG, C_GRAY, C_GREEN,
-    C_ORANGE, C_PURPLE, C_RED, C_SELECT_BG, C_YELLOW,
+    display_width, line_plain_text, rendered_line_content, rendered_line_prefix, truncate_to_width,
+    BlockKind, C_BG, C_BLUE, C_FG, C_GRAY, C_GREEN, C_ORANGE, C_PURPLE, C_RED, C_SELECT_BG,
+    C_YELLOW,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -207,7 +208,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.show_help {
         draw_help(frame, area);
     }
-    if app.pending_prefix.is_some() && !app.show_help {
+    if (app.pending_prefix.is_some()
+        || app.preview.pending_yank.is_some()
+        || app.preview.pending_g)
+        && !app.show_help
+    {
         draw_which_key(frame, app, area);
     }
     if app.pending_edit.is_some() && !app.show_help {
@@ -1586,6 +1591,45 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+fn highlight_line_char_range(
+    line: &Line<'static>,
+    prefix_chars: usize,
+    start: usize,
+    end_excl: usize,
+    bg: Color,
+) -> Line<'static> {
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut idx = 0usize;
+    for sp in &line.spans {
+        let mut seg = String::new();
+        let mut seg_selected = false;
+        for ch in sp.content.chars() {
+            let global = idx;
+            idx += 1;
+            let selected = global >= prefix_chars + start && global < prefix_chars + end_excl;
+            if selected != seg_selected && !seg.is_empty() {
+                let st = if seg_selected {
+                    sp.style.fg(C_FG).bg(bg)
+                } else {
+                    sp.style
+                };
+                out.push(Span::styled(std::mem::take(&mut seg), st));
+            }
+            seg_selected = selected;
+            seg.push(ch);
+        }
+        if !seg.is_empty() {
+            let st = if seg_selected {
+                sp.style.fg(C_FG).bg(bg)
+            } else {
+                sp.style
+            };
+            out.push(Span::styled(seg, st));
+        }
+    }
+    Line::from(out)
+}
+
 fn draw_preview(frame: &mut Frame, app: &mut App, area: Rect, full: bool) {
     let active = app.focus == Focus::Preview || app.focus == Focus::FullPreview;
     let border_style = if active {
@@ -1627,18 +1671,6 @@ fn draw_preview(frame: &mut Frame, app: &mut App, area: Rect, full: bool) {
     let view_height = inner.height as usize;
     let scroll = app.clamp_preview(view_height);
     let mut lines = app.preview.rendered.clone();
-    if let Some(v) = app.preview.visual {
-        if !lines.is_empty() {
-            let last = lines.len() - 1;
-            let lo = v.anchor.min(v.cursor).min(last);
-            let hi = v.anchor.max(v.cursor).min(last);
-            for line in lines.iter_mut().take(hi + 1).skip(lo) {
-                *line = line
-                    .clone()
-                    .style(Style::default().bg(Color::Rgb(69, 133, 136)).fg(C_FG));
-            }
-        }
-    }
     let search_q = app.preview.search_query.trim().to_lowercase();
     if !search_q.is_empty() {
         let current_match = app
@@ -1667,6 +1699,75 @@ fn draw_preview(frame: &mut Frame, app: &mut App, area: Rect, full: bool) {
                     .collect();
                 *line = Line::from(spans);
             }
+        }
+    }
+    // 可视选区优先于搜索高亮显示
+    if let Some(v) = app.preview.visual {
+        if !lines.is_empty() {
+            let last = lines.len() - 1;
+            let sel_bg = Color::Rgb(69, 133, 136);
+            if v.mode == VisualMode::Line {
+                let lo = v.anchor.min(v.cursor).min(last);
+                let hi = v.anchor.max(v.cursor).min(last);
+                for line in lines.iter_mut().take(hi + 1).skip(lo) {
+                    let spans: Vec<Span<'static>> = line
+                        .spans
+                        .iter()
+                        .map(|sp| {
+                            let st = sp.style.fg(C_FG).bg(sel_bg);
+                            Span::styled(sp.content.clone(), st)
+                        })
+                        .collect();
+                    *line = Line::from(spans).style(Style::default().bg(sel_bg).fg(C_FG));
+                }
+            } else {
+                let (sl, sc, el, ec) = if v.anchor < v.cursor
+                    || (v.anchor == v.cursor && v.anchor_col <= v.cursor_col)
+                {
+                    (v.anchor, v.anchor_col, v.cursor, v.cursor_col)
+                } else {
+                    (v.cursor, v.cursor_col, v.anchor, v.anchor_col)
+                };
+                let sl = sl.min(last);
+                let el = el.min(last);
+                for idx in sl..=el {
+                    let kind = app
+                        .preview
+                        .meta
+                        .get(idx)
+                        .map(|m| m.kind)
+                        .unwrap_or(BlockKind::Other);
+                    let (prefix_chars, _) =
+                        rendered_line_prefix(&app.preview.rendered[idx], kind);
+                    let content_len = rendered_line_content(&app.preview.rendered[idx], kind)
+                        .chars()
+                        .count();
+                    let start = if idx == sl { sc.min(content_len) } else { 0 };
+                    let end_excl = if idx == el {
+                        ec.saturating_add(1).min(content_len)
+                    } else {
+                        content_len
+                    };
+                    if start < end_excl {
+                        lines[idx] = highlight_line_char_range(
+                            &lines[idx],
+                            prefix_chars,
+                            start,
+                            end_excl,
+                            sel_bg,
+                        );
+                    }
+                }
+            }
+        }
+    } else if active && !app.preview.rendered.is_empty() {
+        let cursor = app.preview.cursor.min(app.preview.rendered.len() - 1);
+        if cursor >= scroll && cursor < scroll + lines.len() {
+            let rel = cursor - scroll;
+            let cursor_bg = Color::Rgb(56, 52, 48);
+            lines[rel] = lines[rel]
+                .clone()
+                .style(Style::default().bg(cursor_bg));
         }
     }
     let mut link_rects: Vec<(Rect, crate::app::LinkEntry)> = Vec::new();
@@ -1754,6 +1855,59 @@ fn draw_preview(frame: &mut Frame, app: &mut App, area: Rect, full: bool) {
             );
         }
     }
+
+    if active && !app.preview.rendered.is_empty() {
+        let (cursor_line, cursor_col) = if let Some(v) = app.preview.visual {
+            if v.mode == VisualMode::Char {
+                (v.cursor, v.cursor_col)
+            } else {
+                (usize::MAX, 0)
+            }
+        } else {
+            (app.preview.cursor, app.preview.cursor_col)
+        };
+        if cursor_line != usize::MAX
+            && cursor_line >= scroll
+            && cursor_line < scroll + view_height
+            && cursor_line < app.preview.rendered.len()
+        {
+            let kind = app
+                .preview
+                .meta
+                .get(cursor_line)
+                .map(|m| m.kind)
+                .unwrap_or(BlockKind::Other);
+            let line = &app.preview.rendered[cursor_line];
+            let (_, prefix_w) = rendered_line_prefix(line, kind);
+            let content = rendered_line_content(line, kind);
+            let chars: Vec<char> = content.chars().collect();
+            let col = cursor_col.min(chars.len());
+            let before: String = chars[..col].iter().collect();
+            let x_off = prefix_w + display_width(&before);
+            let cell_char = if col < chars.len() { chars[col] } else { ' ' };
+            let cell_w = cell_char.width().unwrap_or(1).max(1) as u16;
+            let x = inner.x.saturating_add(x_off as u16);
+            if x < inner.x + inner.width {
+                let w = cell_w.min(inner.x + inner.width - x);
+                let rect = Rect {
+                    x,
+                    y: inner.y + (cursor_line - scroll) as u16,
+                    width: w,
+                    height: 1,
+                };
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        cell_char.to_string(),
+                        Style::default()
+                            .fg(C_BG)
+                            .bg(C_FG)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    rect,
+                );
+            }
+        }
+    }
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
@@ -1773,10 +1927,16 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             | InputPurpose::PreviewSearch => ("SEARCH", C_GREEN),
             _ => ("INPUT", C_YELLOW),
         }
-    } else if app.visual_select.is_some() || app.preview.visual.is_some() {
+    } else if let Some(v) = &app.preview.visual {
+        if v.mode == VisualMode::Char {
+            ("V-CHAR", C_PURPLE)
+        } else {
+            ("V-LINE", C_PURPLE)
+        }
+    } else if app.visual_select.is_some() {
         ("VISUAL", C_PURPLE)
-    } else if app.focus == Focus::Preview || app.focus == Focus::FullPreview {
-        ("PREVIEW", C_BLUE)
+    } else if app.preview.pending_yank.is_some() {
+        ("YANK", C_YELLOW)
     } else {
         ("NORMAL", C_BLUE)
     };
@@ -1793,6 +1953,18 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         if !level.items.is_empty() {
             right_parts.push(format!("{}/{}", level.selected + 1, level.items.len()));
         }
+    }
+    if matches!(app.focus, Focus::Preview | Focus::FullPreview)
+        && !app.preview.rendered.is_empty()
+    {
+        let len = app.preview.rendered.len();
+        let start = app.preview.content_start.min(len - 1);
+        let cursor = app.preview.cursor.clamp(start, len - 1);
+        right_parts.push(format!(
+            "行 {}/{}",
+            cursor - start + 1,
+            len - start
+        ));
     }
     if !app.selected_ids.is_empty() {
         right_parts.push(format!("S {}", app.selected_ids.len()));
@@ -1848,6 +2020,75 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
 fn which_key_content(
     app: &App,
 ) -> (&'static str, Vec<(&'static str, Vec<(&'static str, &'static str)>)>) {
+    if app.preview.pending_g {
+        return (
+            "g · 预览",
+            vec![(
+                "跳转 / 复制",
+                vec![
+                    ("gg", "回到正文开头"),
+                    ("gy", "复制整页 Markdown"),
+                ],
+            )],
+        );
+    }
+    if let Some(pending) = app.preview.pending_yank {
+        match pending.stage {
+            YankStage::TextInner | YankStage::TextAround => {
+                let title = if pending.stage == YankStage::TextInner {
+                    "y i · 文本对象"
+                } else {
+                    "y a · 文本对象"
+                };
+                return (
+                    title,
+                    vec![(
+                        "选择块",
+                        vec![
+                            ("ip / ap", "段落（不含 / 含空行）"),
+                            ("ic / ac", "代码块（内 / 含围栏）"),
+                            ("is / as", "标题小节（内 / 含标题）"),
+                            ("il / al", "列表项（内 / 整项子树）"),
+                            ("iw / aw", "单词（内 / 含空格）"),
+                        ],
+                    )],
+                );
+            }
+            YankStage::G => {
+                return (
+                    "y g",
+                    vec![("到开头", vec![("ygg", "复制到正文开头")])],
+                );
+            }
+            YankStage::Operator => {
+                return (
+                    "y · 复制",
+                    vec![
+                        (
+                            "行",
+                            vec![
+                                ("yy", "当前行"),
+                                ("yj / yk", "当前行 + 下/上行（可加计数）"),
+                                ("yG / ygg", "到文末 / 文首"),
+                                ("y} / y{", "到下一段 / 上一段"),
+                            ],
+                        ),
+                        (
+                            "块",
+                            vec![
+                                ("yip / yap", "段落（不含 / 含空行）"),
+                                ("yic / yac", "代码块（内 / 含围栏）"),
+                                ("yis / yas", "标题小节（内 / 含标题）"),
+                                ("yil / yal", "列表项（内 / 整项子树）"),
+                                ("yiw / yaw", "单词（内 / 含空格）"),
+                            ],
+                        ),
+                        ("提示", vec![("gy", "普通模式下复制整页 Markdown")]),
+                    ],
+                );
+            }
+        }
+    }
     match app.pending_prefix {
         Some('g') => (
             "g 前缀",
@@ -2278,14 +2519,16 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         Line::from(Span::styled("导航", Style::default().fg(C_YELLOW).add_modifier(Modifier::BOLD))),
         Line::from("  j/k ↓/↑ 上一项/下一项（列表仅保留这两套选择键）"),
         Line::from("  Ctrl+f / Ctrl+b 预览窗格向下/向上翻一页（列表焦点也可用）"),
-        Line::from("  h/l ←/→ 上一级/进入目录   Enter/o 进入目录（文件仅在第三列预览）   K/J 滚动预览"),
+        Line::from("  h/l ←/→ 列表: 上一级/进入目录 · 预览: 左右移动列   Enter/o 进入目录   K/J 滚动预览"),
         Line::from("  F 全屏预览   Tab Spot 信息弹窗   T 标题大纲   Ctrl+k 命令面板"),
-        Line::from("  Ctrl+p 聚焦预览: PgUp/PgDn 或 Ctrl+f/b 翻页 · Space 下一页 · b 上一页 · Esc 返回"),
+        Line::from("  Ctrl+p 聚焦预览: j/k 行 · h/l 列 · 0/^/$ · PgUp/PgDn · Ctrl+f/b 翻页 · Esc 返回"),
         Line::from("  预览区: / 页内搜索 · n/N 匹配 · [ / ] 上/下一个标题"),
         Line::default(),
         Line::from(Span::styled("选择与复制", Style::default().fg(C_YELLOW).add_modifier(Modifier::BOLD))),
         Line::from("  Space 选择并下移   Ctrl+a 全选   Ctrl+r 反选"),
-        Line::from("  预览区: Y 复制地址   y 复制 Markdown   c 复制纯文本"),
+        Line::from("  预览普通模式: yy 当前行 · yj/yk 多行 · yG/ygg 首尾 · y}/y{ 段落边界 · 可加计数"),
+        Line::from("  预览块: yip/yap 段落 · yic/yac 代码块 · yis/yas 小节 · yil/yal 列表 · yiw/yaw 单词"),
+        Line::from("  预览区: v 字符可视 · V 行可视 · y 复制 · Y 地址 · c 纯文本 · gy 整页 Markdown"),
         Line::from("  v/V 可视选择（选择/取消）  Esc 清除选择/过滤/搜索"),
         Line::from("  y 导出并复制选中/当前文件到系统剪贴板   Y/X 取消选择/剪切"),
         Line::from("  x 剪切选中/当前条目   p/P 移动到当前目录（先 x 再进入目标目录按 p）"),
@@ -2306,9 +2549,9 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         Line::from("  L 查看异步日志（同步、写操作、搜索、错误等）"),
         Line::from("  H 最近访问 · 预览区 Enter/o 打开链接列表，或直接鼠标点击预览中的 URL 打开"),
         Line::from("  标题大纲 T 快速跳转标题；命令面板 Ctrl+k 支持搜索执行所有常用命令"),
-        Line::from("  标签页: tt 新建（当前目录）· tc 关闭 · [ ] 上/下一个 · 1-9 切换 · { } 交换位置"),
+        Line::from("  标签页: tt 新建（当前目录）· tc 关闭 · [ ] 上/下一个 · 1-9 切换（列表）· { } 交换"),
         Line::from("  鼠标: 左键选择/双击进入目录 · 点击标签切换 · 滚轮滚动列表与预览"),
-        Line::from("  配置文件 guide_style / guide_color 可设层级参考线样式与颜色"),
+        Line::from("  配置 guide_style / guide_color 参考线；preview_copy_mode=rendered/markdown"),
         Line::from("  g 前缀: gh 顶层根目录"),
         Line::from("  , 前缀: ,n/,N 自然名称排序 · ,m/,M 更新时间排序"),
         Line::from("  ~ / F1 帮助   q/Q 退出"),

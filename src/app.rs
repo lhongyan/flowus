@@ -1,8 +1,9 @@
 use crate::api::FlowUsApi;
 use crate::cache::Cache;
 use crate::markdown::{
-    display_width, line_plain_text, markdown_to_plain, render_markdown, strip_render_prefix,
-    C_BLUE, C_FG, C_GRAY, C_RED, C_YELLOW,
+    display_width, line_plain_text, markdown_to_plain, render_markdown_doc,
+    rendered_line_content, strip_render_prefix, BlockKind, LineMeta, C_BLUE, C_FG, C_GRAY,
+    C_RED, C_YELLOW,
 };
 use crate::model::{can_enter, format_time, icon_prefix, icon_rgb, is_folder_like, sort_pages, PageItem};
 use crossterm::event::{
@@ -173,10 +174,19 @@ fn prev_word_start(chars: &[char], cursor: usize) -> usize {
     i
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualMode {
+    Line,
+    Char,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct VisualState {
     pub anchor: usize,
     pub cursor: usize,
+    pub mode: VisualMode,
+    pub anchor_col: usize,
+    pub cursor_col: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -199,6 +209,29 @@ pub struct PendingEdit {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YankStage {
+    Operator,
+    TextInner,
+    TextAround,
+    G,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct YankPending {
+    pub stage: YankStage,
+    pub op_count: usize,
+    pub num: usize,
+    pub has_num: bool,
+}
+
+impl YankPending {
+    pub fn total_count(&self) -> usize {
+        let motion = if self.has_num { self.num } else { 1 };
+        self.op_count.saturating_mul(motion).max(1)
+    }
+}
+
 #[derive(Clone)]
 pub struct PreviewState {
     pub item: Option<PageItem>,
@@ -219,6 +252,15 @@ pub struct PreviewState {
     pub search_matches: Vec<usize>,
     pub search_index: usize,
     pub headings: Vec<usize>,
+    pub cursor: usize,
+    pub cursor_col: usize,
+    pub meta: Vec<LineMeta>,
+    pub logical_plain: Vec<String>,
+    pub content_start: usize,
+    pub pending_yank: Option<YankPending>,
+    pub pending_g: bool,
+    pub count_prefix: Option<usize>,
+    pub rendered_item_id: Option<String>,
 }
 
 impl Default for PreviewState {
@@ -242,6 +284,15 @@ impl Default for PreviewState {
             search_matches: Vec::new(),
             search_index: 0,
             headings: Vec::new(),
+            cursor: 0,
+            cursor_col: 0,
+            meta: Vec::new(),
+            logical_plain: Vec::new(),
+            content_start: 0,
+            pending_yank: None,
+            pending_g: false,
+            count_prefix: None,
+            rendered_item_id: None,
         }
     }
 }
@@ -588,6 +639,7 @@ pub struct App {
     pub cut_ids: HashSet<String>,
     pub layout_ratio: (u16, u16, u16),
     pub guide: crate::config::GuideConfig,
+    pub preview_copy_raw: bool,
     pub show_spot: bool,
     pub list_view_height: usize,
     pub spinner_frame: usize,
@@ -697,6 +749,264 @@ fn push_preview_meta(
     }
 }
 
+fn pad_meta_other(lines_len: usize, meta: &mut Vec<LineMeta>) {
+    while meta.len() < lines_len {
+        meta.push(LineMeta::other());
+    }
+}
+
+fn append_plain_lines(
+    new_lines: Vec<Line<'static>>,
+    lines: &mut Vec<Line<'static>>,
+    meta: &mut Vec<LineMeta>,
+    logical_plain: &mut Vec<String>,
+    kind: BlockKind,
+) {
+    for line in new_lines {
+        let plain = strip_render_prefix(&line_plain_text(&line));
+        let id = logical_plain.len();
+        logical_plain.push(plain);
+        lines.push(line);
+        meta.push(LineMeta {
+            source_line: None,
+            logical_line: Some(id),
+            kind,
+        });
+    }
+}
+
+fn word_range_in_line(content: &str, col: usize, around: bool) -> Option<(usize, usize)> {
+    let chars: Vec<char> = content.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let col = col.min(chars.len() - 1);
+    let class = |c: char| -> u8 {
+        if c.is_whitespace() {
+            0
+        } else if c.is_alphanumeric() || c == '_' || !c.is_ascii() {
+            1
+        } else {
+            2
+        }
+    };
+    let cls = class(chars[col]);
+    let mut start = col;
+    while start > 0 && class(chars[start - 1]) == cls {
+        start -= 1;
+    }
+    let mut end = col;
+    while end + 1 < chars.len() && class(chars[end + 1]) == cls {
+        end += 1;
+    }
+    if around {
+        let mut e = end;
+        while e + 1 < chars.len() && chars[e + 1].is_whitespace() {
+            e += 1;
+        }
+        if e > end {
+            end = e;
+        } else {
+            let mut s = start;
+            while s > 0 && chars[s - 1].is_whitespace() {
+                s -= 1;
+            }
+            start = s;
+        }
+    }
+    Some((start, end))
+}
+
+fn source_line_indent(line: &str) -> usize {
+    let mut n = 0usize;
+    for c in line.chars() {
+        match c {
+            ' ' => n += 1,
+            '\t' => n += 4,
+            _ => break,
+        }
+    }
+    n
+}
+
+fn source_list_marker_indent(line: &str) -> Option<usize> {
+    let indent = source_line_indent(line);
+    let t = line.trim_start();
+    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
+        return Some(indent);
+    }
+    let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && t[digits..].starts_with(". ") {
+        return Some(indent);
+    }
+    None
+}
+
+fn source_heading_level(line: &str) -> Option<usize> {
+    let t = line.trim_start();
+    let hashes = t.chars().take_while(|c| *c == '#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = &t[hashes..];
+    if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+        Some(hashes)
+    } else {
+        None
+    }
+}
+
+fn source_paragraph_range(
+    lines: &[&str],
+    cur: usize,
+    include_blank: bool,
+) -> Option<(usize, usize)> {
+    let n = lines.len();
+    if n == 0 {
+        return None;
+    }
+    let cur = cur.min(n - 1);
+    let blank = |i: usize| lines[i].trim().is_empty();
+    let mut seed = cur;
+    if blank(seed) {
+        if let Some(j) = (seed + 1..n).find(|&j| !blank(j)) {
+            seed = j;
+        } else if let Some(j) = (0..seed).rev().find(|&j| !blank(j)) {
+            seed = j;
+        } else {
+            return Some((cur, cur));
+        }
+    }
+    let mut lo = seed;
+    while lo > 0 && !blank(lo - 1) {
+        lo -= 1;
+    }
+    let mut hi = seed;
+    while hi + 1 < n && !blank(hi + 1) {
+        hi += 1;
+    }
+    if include_blank && hi + 1 < n && blank(hi + 1) {
+        hi += 1;
+    }
+    Some((lo, hi))
+}
+
+fn source_code_block_range(lines: &[&str], cur: usize) -> Option<(usize, usize)> {
+    let mut in_code = false;
+    let mut start = 0usize;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("```") {
+            if !in_code {
+                in_code = true;
+                start = i;
+            } else {
+                if cur >= start && cur <= i {
+                    return Some((start, i));
+                }
+                in_code = false;
+            }
+        }
+    }
+    None
+}
+
+fn source_heading_section_range(
+    lines: &[&str],
+    cur: usize,
+    include_heading: bool,
+) -> Option<(usize, usize)> {
+    let n = lines.len();
+    if n == 0 {
+        return None;
+    }
+    let cur = cur.min(n - 1);
+    let mut head: Option<(usize, usize)> = None;
+    for i in 0..=cur {
+        if let Some(level) = source_heading_level(lines[i]) {
+            head = Some((i, level));
+        }
+    }
+    let (heading_idx, level) = head?;
+    let mut end = n - 1;
+    for j in heading_idx + 1..n {
+        if let Some(l) = source_heading_level(lines[j]) {
+            if l <= level {
+                end = j - 1;
+                break;
+            }
+        }
+    }
+    let start = if include_heading {
+        heading_idx
+    } else {
+        heading_idx + 1
+    };
+    if start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn source_list_item_range(lines: &[&str], cur: usize, around: bool) -> Option<(usize, usize)> {
+    let n = lines.len();
+    if n == 0 || cur >= n {
+        return None;
+    }
+    let (item_start, item_indent) = if let Some(ind) = source_list_marker_indent(lines[cur]) {
+        (cur, ind)
+    } else {
+        let cur_indent = source_line_indent(lines[cur]);
+        if cur_indent == 0 {
+            return None;
+        }
+        let mut found = None;
+        for i in (0..cur).rev() {
+            if lines[i].trim().is_empty() {
+                break;
+            }
+            if let Some(ind) = source_list_marker_indent(lines[i]) {
+                if ind < cur_indent {
+                    found = Some((i, ind));
+                    break;
+                }
+            }
+        }
+        found?
+    };
+    let mut end = item_start;
+    for j in item_start + 1..n {
+        let l = lines[j];
+        if l.trim().is_empty() {
+            break;
+        }
+        if let Some(ind) = source_list_marker_indent(l) {
+            if ind <= item_indent {
+                break;
+            }
+            end = j;
+            continue;
+        }
+        if source_line_indent(l) <= item_indent {
+            break;
+        }
+        end = j;
+    }
+    if around {
+        Some((item_start, end))
+    } else {
+        let mut inner_end = item_start;
+        for j in item_start + 1..=end {
+            if let Some(ind) = source_list_marker_indent(lines[j]) {
+                if ind > item_indent {
+                    break;
+                }
+            }
+            inner_end = j;
+        }
+        Some((item_start, inner_end))
+    }
+}
+
 impl App {
     pub fn new(api: Arc<FlowUsApi>) -> Self {
         let cache = Cache::load();
@@ -800,6 +1110,7 @@ impl App {
             cut_ids: HashSet::new(),
             layout_ratio: crate::config::resolve_layout_ratio(&crate::config::load_config()),
             guide: crate::config::resolve_guide(&crate::config::load_config()),
+            preview_copy_raw: crate::config::resolve_preview_copy_raw(&crate::config::load_config()),
             show_spot: false,
             list_view_height: 20,
             spinner_frame: 0,
@@ -1338,6 +1649,12 @@ impl App {
         let height = self.preview.view_height.max(1);
         let target = line.saturating_sub(height / 3);
         self.preview.scroll = target.min(self.preview.max_scroll.max(target));
+        if !self.preview.rendered.is_empty() {
+            let start = self.preview.content_start.min(self.preview.rendered.len() - 1);
+            self.preview.cursor = line
+                .min(self.preview.rendered.len() - 1)
+                .max(start);
+        }
     }
 
     fn apply_preview_search_live(&mut self) {
@@ -2401,7 +2718,8 @@ impl App {
                 if self.preview.item.is_some() {
                     self.focus = Focus::Preview;
                     self.preview.dirty = true;
-                    self.set_status("聚焦预览窗格 · Esc/Ctrl+p 返回列表");
+                    self.focus_preview_cursor_from_view();
+                    self.update_preview_cursor_status();
                 } else {
                     self.set_status("当前没有可预览内容");
                 }
@@ -2484,6 +2802,14 @@ impl App {
         };
         self.outline_modal = None;
         self.preview.scroll = entry.line.saturating_sub(1);
+        if !self.preview.rendered.is_empty() {
+            let start = self.preview.content_start.min(self.preview.rendered.len() - 1);
+            self.preview.cursor = entry
+                .line
+                .saturating_sub(1)
+                .min(self.preview.rendered.len() - 1)
+                .max(start);
+        }
         if self.focus != Focus::FullPreview {
             self.focus = Focus::Preview;
         }
@@ -3033,6 +3359,11 @@ impl App {
                 self.full_from = other;
                 self.focus = Focus::FullPreview;
                 self.preview.dirty = true;
+                if other == Focus::Preview {
+                    self.ensure_preview_cursor_ready();
+                } else {
+                    self.focus_preview_cursor_from_view();
+                }
             }
         }
     }
@@ -3920,30 +4251,663 @@ impl App {
         }
     }
 
+    fn preview_content_bounds(&self) -> (usize, usize) {
+        let len = self.preview.rendered.len();
+        if len == 0 {
+            return (0, 0);
+        }
+        let start = self.preview.content_start.min(len - 1);
+        (start, len - 1)
+    }
+
+    fn preview_cursor(&self) -> usize {
+        let len = self.preview.rendered.len();
+        if len == 0 {
+            return 0;
+        }
+        let (start, end) = self.preview_content_bounds();
+        self.preview.cursor.clamp(start, end)
+    }
+
+    fn preview_line_content(&self, idx: usize) -> String {
+        let len = self.preview.rendered.len();
+        if len == 0 || idx >= len {
+            return String::new();
+        }
+        let kind = self
+            .preview
+            .meta
+            .get(idx)
+            .map(|m| m.kind)
+            .unwrap_or(BlockKind::Other);
+        rendered_line_content(&self.preview.rendered[idx], kind)
+    }
+
+    fn preview_line_char_len(&self, idx: usize) -> usize {
+        self.preview_line_content(idx).chars().count()
+    }
+
+    fn clamp_preview_cursor_col(&mut self) {
+        let idx = self.preview_cursor();
+        let max = self.preview_line_char_len(idx);
+        if self.preview.cursor_col > max {
+            self.preview.cursor_col = max;
+        }
+    }
+
+    fn move_preview_col(&mut self, delta: i64) {
+        if self.preview.rendered.is_empty() {
+            return;
+        }
+        let idx = self.preview_cursor();
+        let max = self.preview_line_char_len(idx);
+        let cur = self.preview.cursor_col.min(max) as i64;
+        self.preview.cursor_col = (cur + delta).clamp(0, max as i64) as usize;
+        self.update_preview_cursor_status();
+    }
+
+    fn set_preview_col(&mut self, col: usize) {
+        if self.preview.rendered.is_empty() {
+            return;
+        }
+        let idx = self.preview_cursor();
+        let max = self.preview_line_char_len(idx);
+        self.preview.cursor_col = col.min(max);
+    }
+
+    fn set_preview_col_first_non_space(&mut self) {
+        if self.preview.rendered.is_empty() {
+            return;
+        }
+        let idx = self.preview_cursor();
+        let content = self.preview_line_content(idx);
+        let col = content.chars().position(|c| !c.is_whitespace()).unwrap_or(0);
+        self.preview.cursor_col = col;
+    }
+
+    fn set_preview_col_end(&mut self) {
+        if self.preview.rendered.is_empty() {
+            return;
+        }
+        let idx = self.preview_cursor();
+        let max = self.preview_line_char_len(idx);
+        self.preview.cursor_col = max.saturating_sub(1);
+    }
+
+    fn ensure_preview_cursor_visible(&mut self) {
+        let len = self.preview.rendered.len();
+        if len == 0 {
+            self.preview.cursor = 0;
+            return;
+        }
+        let (start, end) = self.preview_content_bounds();
+        let c = self.preview.cursor.clamp(start, end);
+        self.preview.cursor = c;
+        let height = self.preview.view_height.max(1);
+        if c < self.preview.scroll {
+            self.preview.scroll = c;
+        } else if c >= self.preview.scroll + height {
+            self.preview.scroll = c + 1 - height;
+        }
+        let max_scroll = len.saturating_sub(height);
+        if self.preview.scroll > max_scroll {
+            self.preview.scroll = max_scroll;
+        }
+    }
+
+    fn ensure_preview_cursor_ready(&mut self) {
+        let len = self.preview.rendered.len();
+        if len == 0 {
+            self.preview.cursor = 0;
+            self.preview.cursor_col = 0;
+            return;
+        }
+        let (start, end) = self.preview_content_bounds();
+        if self.preview.cursor < start || self.preview.cursor > end {
+            self.preview.cursor = self.preview.scroll.clamp(start, end);
+            self.preview.cursor_col = 0;
+        }
+        self.ensure_preview_cursor_visible();
+        self.clamp_preview_cursor_col();
+    }
+
+    fn focus_preview_cursor_from_view(&mut self) {
+        let len = self.preview.rendered.len();
+        if len == 0 {
+            self.preview.cursor = 0;
+            self.preview.cursor_col = 0;
+            return;
+        }
+        let (start, end) = self.preview_content_bounds();
+        let height = self.preview.view_height.max(1);
+        let scroll = self.preview.scroll;
+        if self.preview.cursor < start
+            || self.preview.cursor > end
+            || self.preview.cursor < scroll
+            || self.preview.cursor >= scroll + height
+        {
+            self.preview.cursor = scroll.clamp(start, end);
+            self.preview.cursor_col = 0;
+        }
+        self.ensure_preview_cursor_ready();
+    }
+
+    fn set_preview_cursor(&mut self, idx: usize) {
+        let len = self.preview.rendered.len();
+        if len == 0 {
+            self.preview.cursor = 0;
+            return;
+        }
+        let (start, end) = self.preview_content_bounds();
+        self.preview.cursor = idx.clamp(start, end);
+        self.ensure_preview_cursor_visible();
+        self.clamp_preview_cursor_col();
+    }
+
+    fn move_preview_cursor(&mut self, delta: i64) {
+        let len = self.preview.rendered.len();
+        if len == 0 {
+            return;
+        }
+        let (start, end) = self.preview_content_bounds();
+        let cur = self.preview_cursor() as i64;
+        let next = (cur + delta).clamp(start as i64, end as i64) as usize;
+        self.preview.cursor = next;
+        self.ensure_preview_cursor_visible();
+        self.clamp_preview_cursor_col();
+        self.update_preview_cursor_status();
+    }
+
+    fn update_preview_cursor_status(&mut self) {
+        if self.preview.rendered.is_empty() {
+            return;
+        }
+        let (start, end) = self.preview_content_bounds();
+        let c = self.preview_cursor();
+        self.set_status(format!(
+            "行 {}/{} · y 复制 · v/V 可视选择 · gg/G 首尾",
+            c - start + 1,
+            end - start + 1
+        ));
+    }
+
+    fn preview_rendered_blank(&self, idx: usize) -> bool {
+        self.preview
+            .rendered
+            .get(idx)
+            .map(|l| line_plain_text(l).trim().is_empty())
+            .unwrap_or(true)
+    }
+
+    fn rendered_paragraph_range(&self, include_blank: bool) -> (usize, usize) {
+        let len = self.preview.rendered.len();
+        if len == 0 {
+            return (0, 0);
+        }
+        let (start, end) = self.preview_content_bounds();
+        let cur = self.preview_cursor();
+        let mut seed = cur;
+        if self.preview_rendered_blank(seed) {
+            if let Some(j) = (seed + 1..=end).find(|&j| !self.preview_rendered_blank(j)) {
+                seed = j;
+            } else if let Some(j) = (start..seed).rev().find(|&j| !self.preview_rendered_blank(j)) {
+                seed = j;
+            } else {
+                return (cur, cur);
+            }
+        }
+        let mut lo = seed;
+        while lo > start && !self.preview_rendered_blank(lo - 1) {
+            lo -= 1;
+        }
+        let mut hi = seed;
+        while hi < end && !self.preview_rendered_blank(hi + 1) {
+            hi += 1;
+        }
+        if include_blank && hi < end && self.preview_rendered_blank(hi + 1) {
+            hi += 1;
+        }
+        (lo, hi)
+    }
+
+    fn next_paragraph_boundary(&self, from: usize, forward: bool) -> usize {
+        let len = self.preview.rendered.len();
+        if len == 0 {
+            return 0;
+        }
+        let (start, end) = self.preview_content_bounds();
+        if forward {
+            let mut i = from;
+            while i < end {
+                i += 1;
+                if self.preview_rendered_blank(i) {
+                    return i;
+                }
+            }
+            end
+        } else {
+            let mut i = from;
+            while i > start {
+                i -= 1;
+                if self.preview_rendered_blank(i) {
+                    return i;
+                }
+            }
+            start
+        }
+    }
+
+    fn rendered_range_for_sources(&self, slo: usize, shi: usize) -> Option<(usize, usize)> {
+        if self.preview.rendered.is_empty() {
+            return None;
+        }
+        let (start, end) = self.preview_content_bounds();
+        let mut first: Option<usize> = None;
+        let mut last: Option<usize> = None;
+        for i in start..=end {
+            if let Some(src) = self.preview.meta.get(i).and_then(|m| m.source_line) {
+                if src >= slo && src <= shi {
+                    if first.is_none() {
+                        first = Some(i);
+                    }
+                    last = Some(i);
+                }
+            }
+        }
+        first.zip(last)
+    }
+
+    fn finish_preview_copy(&mut self, text: &str, line_count: usize) {
+        if text.is_empty() {
+            self.set_status("复制内容为空");
+            return;
+        }
+        if copy_to_clipboard(text) {
+            let chars = text.chars().count();
+            self.preview.pending_yank = None;
+            self.set_status(format!("已复制 {} 行（{} 字符）", line_count, chars));
+        } else {
+            self.set_error("复制失败：未找到 xclip / wl-copy");
+        }
+    }
+
+    fn copy_raw_source_range(&mut self, slo: usize, shi: usize) {
+        let source: Vec<&str> = self.preview.markdown.lines().collect();
+        if source.is_empty() {
+            self.set_error("当前没有可复制内容");
+            return;
+        }
+        let lo = slo.min(source.len() - 1);
+        let hi = shi.min(source.len() - 1).max(lo);
+        let text = source[lo..=hi].join("\n");
+        let lines = hi - lo + 1;
+        self.finish_preview_copy(&text, lines);
+    }
+
+    fn copy_rendered_range(&mut self, lo: usize, hi: usize) {
+        let len = self.preview.rendered.len();
+        if len == 0 {
+            self.set_error("当前没有可复制内容");
+            return;
+        }
+        let (start, end) = self.preview_content_bounds();
+        let lo = lo.max(start).min(end);
+        let hi = hi.max(lo).min(end);
+        if self.preview_copy_raw {
+            let mut src_range: Option<(usize, usize)> = None;
+            for i in lo..=hi {
+                if let Some(src) = self.preview.meta.get(i).and_then(|m| m.source_line) {
+                    src_range = Some(match src_range {
+                        None => (src, src),
+                        Some((a, b)) => (a.min(src), b.max(src)),
+                    });
+                }
+            }
+            if let Some((slo, shi)) = src_range {
+                self.copy_raw_source_range(slo, shi);
+                return;
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut last_logical: Option<usize> = None;
+        for i in lo..=hi {
+            if let Some(m) = self.preview.meta.get(i) {
+                if let Some(id) = m.logical_line {
+                    if last_logical != Some(id) {
+                        out.push(
+                            self.preview
+                                .logical_plain
+                                .get(id)
+                                .cloned()
+                                .unwrap_or_default(),
+                        );
+                        last_logical = Some(id);
+                    }
+                } else if m.kind == BlockKind::Other && m.source_line.is_none() {
+                    let plain = strip_render_prefix(&line_plain_text(&self.preview.rendered[i]));
+                    out.push(plain);
+                    last_logical = None;
+                }
+            }
+        }
+        let text = out.join("\n");
+        let lines = out.len();
+        self.finish_preview_copy(&text, lines);
+    }
+
+    fn copy_source_range(&mut self, slo: usize, shi: usize) {
+        if self.preview_copy_raw {
+            self.copy_raw_source_range(slo, shi);
+        } else if let Some((lo, hi)) = self.rendered_range_for_sources(slo, shi) {
+            self.copy_rendered_range(lo, hi);
+        } else if self.preview.markdown.is_empty() {
+            let (lo, hi) = self.rendered_paragraph_range(false);
+            self.copy_rendered_range(lo, hi);
+        } else {
+            self.set_error("所选内容在预览中不可见");
+        }
+    }
+
+    fn preview_cursor_source_line(&self) -> Option<usize> {
+        let len = self.preview.meta.len();
+        if len == 0 {
+            return None;
+        }
+        let cur = self.preview_cursor().min(len - 1);
+        if let Some(src) = self.preview.meta[cur].source_line {
+            return Some(src);
+        }
+        for i in (0..cur).rev() {
+            if let Some(src) = self.preview.meta[i].source_line {
+                return Some(src);
+            }
+        }
+        for i in (cur + 1)..len {
+            if let Some(src) = self.preview.meta[i].source_line {
+                return Some(src);
+            }
+        }
+        None
+    }
+
+    fn apply_yank_text_object(&mut self, ch: char, around: bool) {
+        let cur_src = self.preview_cursor_source_line();
+        match ch {
+            'p' => {
+                let range = {
+                    let lines: Vec<&str> = self.preview.markdown.lines().collect();
+                    if lines.is_empty() {
+                        None
+                    } else {
+                        cur_src.and_then(|c| source_paragraph_range(&lines, c, around))
+                    }
+                };
+                if let Some((lo, hi)) = range {
+                    self.copy_source_range(lo, hi);
+                } else {
+                    let (lo, hi) = self.rendered_paragraph_range(around);
+                    self.copy_rendered_range(lo, hi);
+                }
+            }
+            'c' => {
+                let lines: Vec<&str> = self.preview.markdown.lines().collect();
+                let range = cur_src.and_then(|c| source_code_block_range(&lines, c));
+                let Some((fs, fe)) = range else {
+                    self.set_error("当前行不在代码块中");
+                    return;
+                };
+                if around {
+                    self.copy_source_range(fs, fe);
+                } else if fe > fs + 1 {
+                    self.copy_source_range(fs + 1, fe - 1);
+                } else {
+                    self.set_error("代码块为空");
+                }
+            }
+            's' => {
+                let lines: Vec<&str> = self.preview.markdown.lines().collect();
+                let range = cur_src.and_then(|c| source_heading_section_range(&lines, c, around));
+                let Some((lo, hi)) = range else {
+                    self.set_error("当前行不在标题小节中");
+                    return;
+                };
+                self.copy_source_range(lo, hi);
+            }
+            'l' => {
+                let lines: Vec<&str> = self.preview.markdown.lines().collect();
+                let range = cur_src.and_then(|c| source_list_item_range(&lines, c, around));
+                let Some((lo, hi)) = range else {
+                    self.set_error("当前行不在列表项中");
+                    return;
+                };
+                self.copy_source_range(lo, hi);
+            }
+            'w' => {
+                let idx = self.preview_cursor();
+                let content = self.preview_line_content(idx);
+                let char_len = content.chars().count();
+                if char_len == 0 {
+                    self.set_status("复制内容为空");
+                    return;
+                }
+                let col = self.preview.cursor_col.min(char_len - 1);
+                let Some((start, end)) = word_range_in_line(&content, col, around) else {
+                    self.set_status("复制内容为空");
+                    return;
+                };
+                let chars: Vec<char> = content.chars().collect();
+                let text: String = chars[start..=end].iter().collect();
+                self.finish_preview_copy(&text, 1);
+            }
+            _ => self.set_error("未知文本对象（p 段落 / c 代码块 / s 小节 / l 列表项 / w 单词）"),
+        }
+    }
+
+    fn start_yank_operator(&mut self, count: Option<usize>) {
+        if self.preview.rendered.is_empty() {
+            self.set_error("当前没有可复制的预览内容");
+            return;
+        }
+        let count = count.unwrap_or(1);
+        self.preview.pending_g = false;
+        self.preview.pending_yank = Some(YankPending {
+            stage: YankStage::Operator,
+            op_count: count.max(1),
+            num: 0,
+            has_num: false,
+        });
+        self.set_status("y: 等待动作（yy 当前行 · yip 段落 · yic 代码块 · yj/yk 多行 · yG 到末尾）");
+    }
+
+    fn handle_pending_yank_key(&mut self, key: KeyEvent) {
+        let Some(mut pending) = self.preview.pending_yank else {
+            return;
+        };
+        if key.code == KeyCode::Esc {
+            self.preview.pending_yank = None;
+            self.set_status("已取消 y 操作");
+            return;
+        }
+        match pending.stage {
+            YankStage::Operator => {
+                if let KeyCode::Char(c) = key.code {
+                    if c.is_ascii_digit() && (c != '0' || pending.has_num) {
+                        let d = c.to_digit(10).unwrap_or(0) as usize;
+                        pending.num = if pending.has_num {
+                            pending.num.saturating_mul(10).saturating_add(d)
+                        } else {
+                            d
+                        }
+                        .min(9999);
+                        pending.has_num = true;
+                        self.preview.pending_yank = Some(pending);
+                        self.set_status(format!("y: 计数 {}", pending.num));
+                        return;
+                    }
+                }
+                match key.code {
+                    KeyCode::Char('y') => {
+                        let n = pending.total_count();
+                        let cur = self.preview_cursor();
+                        let (_, end) = self.preview_content_bounds();
+                        let hi = cur.saturating_add(n.saturating_sub(1)).min(end);
+                        self.preview.pending_yank = None;
+                        self.copy_rendered_range(cur, hi);
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        let n = pending.total_count();
+                        let cur = self.preview_cursor();
+                        let (_, end) = self.preview_content_bounds();
+                        let hi = cur.saturating_add(n).min(end);
+                        self.preview.pending_yank = None;
+                        self.copy_rendered_range(cur, hi);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        let n = pending.total_count();
+                        let cur = self.preview_cursor();
+                        let (start, _) = self.preview_content_bounds();
+                        let lo = cur.saturating_sub(n).max(start);
+                        self.preview.pending_yank = None;
+                        self.copy_rendered_range(lo, cur);
+                    }
+                    KeyCode::Char('G') => {
+                        let cur = self.preview_cursor();
+                        let (start, end) = self.preview_content_bounds();
+                        let target = if pending.has_num {
+                            let line_no = pending
+                                .op_count
+                                .saturating_mul(pending.num)
+                                .max(1);
+                            start.saturating_add(line_no.saturating_sub(1)).min(end)
+                        } else {
+                            end
+                        };
+                        self.preview.pending_yank = None;
+                        if target >= cur {
+                            self.copy_rendered_range(cur, target);
+                        } else {
+                            self.copy_rendered_range(target, cur);
+                        }
+                    }
+                    KeyCode::Char('g') => {
+                        pending.stage = YankStage::G;
+                        self.preview.pending_yank = Some(pending);
+                        self.set_status("y g: 再按 g 复制到文首");
+                    }
+                    KeyCode::Char('}') => {
+                        let n = pending.total_count();
+                        let cur = self.preview_cursor();
+                        let mut target = cur;
+                        for _ in 0..n {
+                            target = self.next_paragraph_boundary(target, true);
+                        }
+                        self.preview.pending_yank = None;
+                        self.copy_rendered_range(cur, target.max(cur));
+                    }
+                    KeyCode::Char('{') => {
+                        let n = pending.total_count();
+                        let cur = self.preview_cursor();
+                        let mut target = cur;
+                        for _ in 0..n {
+                            target = self.next_paragraph_boundary(target, false);
+                        }
+                        self.preview.pending_yank = None;
+                        self.copy_rendered_range(target.min(cur), cur);
+                    }
+                    KeyCode::Char('i') => {
+                        pending.stage = YankStage::TextInner;
+                        self.preview.pending_yank = Some(pending);
+                        self.set_status(
+                            "y i: 文本对象（p 段落 · c 代码块 · s 小节 · l 列表项 · w 单词）",
+                        );
+                    }
+                    KeyCode::Char('a') => {
+                        pending.stage = YankStage::TextAround;
+                        self.preview.pending_yank = Some(pending);
+                        self.set_status(
+                            "y a: 文本对象（p 段落 · c 代码块 · s 小节 · l 列表项 · w 单词）",
+                        );
+                    }
+                    _ => {
+                        self.preview.pending_yank = None;
+                        self.set_status(
+                            "未知 y 动作（yy/yj/yk/yG/ygg/yip/yap/yic/yac/yis/yas/yil/yal）",
+                        );
+                    }
+                }
+            }
+            YankStage::TextInner | YankStage::TextAround => {
+                let around = pending.stage == YankStage::TextAround;
+                match key.code {
+                    KeyCode::Char(c @ ('p' | 'c' | 's' | 'l' | 'w')) => {
+                        self.preview.pending_yank = None;
+                        self.apply_yank_text_object(c, around);
+                    }
+                    _ => {
+                        self.preview.pending_yank = None;
+                        self.set_status("未知文本对象（p/c/s/l/w）");
+                    }
+                }
+            }
+            YankStage::G => match key.code {
+                KeyCode::Char('g') => {
+                    let cur = self.preview_cursor();
+                    let (start, _) = self.preview_content_bounds();
+                    self.preview.pending_yank = None;
+                    self.copy_rendered_range(start, cur);
+                }
+                _ => {
+                    self.preview.pending_yank = None;
+                    self.set_status("y g: 仅支持 ygg");
+                }
+            },
+        }
+    }
+
     fn start_visual(&mut self) {
+        self.start_visual_mode(VisualMode::Line);
+    }
+
+    fn start_visual_mode(&mut self, mode: VisualMode) {
         if self.preview.rendered.is_empty() {
             self.set_error("当前没有可选择的预览内容");
             return;
         }
-        let max_line = self.preview.rendered.len().saturating_sub(1);
-        let anchor = self.preview.scroll.min(max_line);
+        let anchor = self.preview_cursor();
+        let max_col = self.preview_line_char_len(anchor);
+        let col = self.preview.cursor_col.min(max_col);
+        self.preview.pending_yank = None;
+        self.preview.pending_g = false;
+        self.preview.count_prefix = None;
         self.preview.visual = Some(VisualState {
             anchor,
             cursor: anchor,
+            mode,
+            anchor_col: if mode == VisualMode::Char { col } else { 0 },
+            cursor_col: if mode == VisualMode::Char { col } else { 0 },
         });
         self.update_visual_status();
         self.ensure_visual_visible();
     }
 
     fn update_visual_status(&mut self) {
+        let base = self.preview.content_start;
         if let Some(v) = &self.preview.visual {
-            let lo = v.anchor.min(v.cursor) + 1;
-            let hi = v.anchor.max(v.cursor) + 1;
+            let lo_abs = v.anchor.min(v.cursor);
+            let hi_abs = v.anchor.max(v.cursor);
+            let lo = lo_abs.saturating_sub(base) + 1;
+            let hi = hi_abs.saturating_sub(base) + 1;
+            let mode = if v.mode == VisualMode::Char {
+                "字符可视选择"
+            } else {
+                "可视选择"
+            };
             self.set_status(format!(
-                "可视选择: 第 {}-{} 行（{} 行）· j/k 调整 · y 复制 · Esc 取消",
+                "{}: 第 {}-{} 行（{} 行）· j/k 调整 · y 复制 · Esc 取消",
+                mode,
                 lo,
                 hi,
-                hi - lo + 1
+                hi_abs - lo_abs + 1
             ));
         }
     }
@@ -3951,34 +4915,90 @@ impl App {
     fn cancel_visual(&mut self) {
         if self.preview.visual.take().is_some() {
             self.set_status("已退出可视选择");
-            if self.focus == Focus::Preview {
-                self.focus = Focus::List;
-                self.preview.dirty = true;
-            }
         }
     }
 
     fn move_visual_cursor(&mut self, delta: i64) {
-        let max = self.preview.rendered.len().saturating_sub(1) as i64;
+        let (start, end) = self.preview_content_bounds();
+        let mut new_line = start;
+        let mut mode = VisualMode::Line;
         if let Some(v) = &mut self.preview.visual {
-            let next = (v.cursor as i64 + delta).clamp(0, max.max(0)) as usize;
+            let next = (v.cursor as i64 + delta).clamp(start as i64, end as i64) as usize;
             v.cursor = next;
+            mode = v.mode;
+            new_line = next;
+        }
+        if mode == VisualMode::Char {
+            let max = self.preview_line_char_len(new_line);
+            if let Some(v) = &mut self.preview.visual {
+                v.cursor_col = v.cursor_col.min(max);
+            }
         }
         self.update_visual_status();
         self.ensure_visual_visible();
     }
 
     fn set_visual_cursor(&mut self, idx: usize) {
-        let max = self.preview.rendered.len().saturating_sub(1);
+        let (start, end) = self.preview_content_bounds();
+        let mut mode = VisualMode::Line;
+        let mut new_line = start;
         if let Some(v) = &mut self.preview.visual {
-            v.cursor = idx.min(max);
+            v.cursor = idx.clamp(start, end);
+            mode = v.mode;
+            new_line = v.cursor;
+        }
+        if mode == VisualMode::Char {
+            let max = self.preview_line_char_len(new_line);
+            if let Some(v) = &mut self.preview.visual {
+                v.cursor_col = v.cursor_col.min(max);
+            }
         }
         self.update_visual_status();
         self.ensure_visual_visible();
     }
 
+    fn move_visual_col(&mut self, delta: i64) {
+        let Some(v) = self.preview.visual else {
+            return;
+        };
+        if v.mode != VisualMode::Char {
+            return;
+        }
+        let len = self.preview.rendered.len();
+        if len == 0 {
+            return;
+        }
+        let line_idx = v.cursor.min(len - 1);
+        let max_col = self.preview_line_char_len(line_idx);
+        if let Some(v) = &mut self.preview.visual {
+            let cur = v.cursor_col.min(max_col) as i64;
+            v.cursor_col = (cur + delta).clamp(0, max_col as i64) as usize;
+        }
+        self.update_visual_status();
+    }
+
+    fn set_visual_col(&mut self, col: usize) {
+        let Some(v) = self.preview.visual else {
+            return;
+        };
+        if v.mode != VisualMode::Char {
+            return;
+        }
+        let len = self.preview.rendered.len();
+        if len == 0 {
+            return;
+        }
+        let line_idx = v.cursor.min(len - 1);
+        let max_col = self.preview_line_char_len(line_idx);
+        if let Some(v) = &mut self.preview.visual {
+            v.cursor_col = col.min(max_col);
+        }
+        self.update_visual_status();
+    }
+
     fn ensure_visual_visible(&mut self) {
         let height = self.preview.view_height.max(1);
+        let len = self.preview.rendered.len();
         if let Some(v) = &self.preview.visual {
             let c = v.cursor;
             if c < self.preview.scroll {
@@ -3986,7 +5006,7 @@ impl App {
             } else if c >= self.preview.scroll + height {
                 self.preview.scroll = c + 1 - height;
             }
-            let max_scroll = self.preview.rendered.len().saturating_sub(height);
+            let max_scroll = len.saturating_sub(height);
             if self.preview.scroll > max_scroll {
                 self.preview.scroll = max_scroll;
             }
@@ -3994,26 +5014,53 @@ impl App {
     }
 
     fn copy_visual_selection(&mut self) {
-        let Some(v) = self.preview.visual else {
+        let Some(v) = self.preview.visual.take() else {
             return;
         };
-        if self.preview.rendered.is_empty() {
-            self.preview.visual = None;
+        let len = self.preview.rendered.len();
+        if len == 0 {
             return;
         }
-        let lo = v.anchor.min(v.cursor).min(self.preview.rendered.len() - 1);
-        let hi = v.anchor.max(v.cursor).min(self.preview.rendered.len() - 1);
-        let mut out: Vec<String> = Vec::new();
-        for line in &self.preview.rendered[lo..=hi] {
-            out.push(strip_render_prefix(&line_plain_text(line)));
+        if v.mode == VisualMode::Char {
+            if self.preview_copy_raw {
+                let lo = v.anchor.min(v.cursor).min(len - 1);
+                let hi = v.anchor.max(v.cursor).min(len - 1);
+                self.copy_rendered_range(lo, hi);
+                return;
+            }
+            let (sl, sc, el, ec) = if v.anchor < v.cursor
+                || (v.anchor == v.cursor && v.anchor_col <= v.cursor_col)
+            {
+                (v.anchor, v.anchor_col, v.cursor, v.cursor_col)
+            } else {
+                (v.cursor, v.cursor_col, v.anchor, v.anchor_col)
+            };
+            let sl = sl.min(len - 1);
+            let el = el.min(len - 1);
+            let mut out: Vec<String> = Vec::new();
+            for idx in sl..=el {
+                let content = self.preview_line_content(idx);
+                let chars: Vec<char> = content.chars().collect();
+                let start_col = if idx == sl { sc.min(chars.len()) } else { 0 };
+                let end_col = if idx == el {
+                    ec.saturating_add(1).min(chars.len())
+                } else {
+                    chars.len()
+                };
+                if start_col <= end_col {
+                    out.push(chars[start_col..end_col].iter().collect());
+                } else {
+                    out.push(String::new());
+                }
+            }
+            let lines = out.len();
+            let text = out.join("\n");
+            self.finish_preview_copy(&text, lines);
+            return;
         }
-        let text = out.join("\n");
-        if copy_to_clipboard(&text) {
-            self.set_status(format!("已复制 {} 行（{} 字符）", hi - lo + 1, text.chars().count()));
-        } else {
-            self.set_error("复制失败：未找到 xclip / wl-copy");
-        }
-        self.preview.visual = None;
+        let lo = v.anchor.min(v.cursor).min(len - 1);
+        let hi = v.anchor.max(v.cursor).min(len - 1);
+        self.copy_rendered_range(lo, hi);
     }
 
     pub fn ensure_list_visible(&mut self, height: usize) {
@@ -4089,10 +5136,46 @@ impl App {
         if !self.preview.dirty && self.preview.rendered_width == width {
             return;
         }
-        let lines = self.build_preview_lines(width);
+        let item_id = self.preview.item.as_ref().map(|i| i.id.clone());
+        let same_item = self.preview.rendered_item_id == item_id;
+        let old_src = if same_item && !self.preview.meta.is_empty() {
+            let ci = self.preview.cursor.min(self.preview.meta.len() - 1);
+            self.preview.meta.get(ci).and_then(|m| m.source_line)
+        } else {
+            None
+        };
+        let (lines, meta, logical_plain, content_start) = self.build_preview_lines(width);
         self.preview.rendered = lines;
+        self.preview.meta = meta;
+        self.preview.logical_plain = logical_plain;
+        self.preview.content_start = content_start;
+        self.preview.rendered_item_id = item_id;
         self.preview.rendered_width = width;
         self.preview.dirty = false;
+        let len = self.preview.rendered.len();
+        if len == 0 {
+            self.preview.cursor = 0;
+        } else {
+            let start = content_start.min(len - 1);
+            let desired = if let Some(src) = old_src {
+                self.preview
+                    .meta
+                    .iter()
+                    .enumerate()
+                    .find(|(i, m)| *i >= start && m.source_line == Some(src))
+                    .map(|(i, _)| i)
+                    .unwrap_or(start)
+            } else {
+                start
+            };
+            self.preview.cursor = desired.clamp(start, len - 1);
+        }
+        if !same_item {
+            self.preview.visual = None;
+            self.preview.pending_yank = None;
+            self.preview.pending_g = false;
+            self.preview.count_prefix = None;
+        }
         self.refresh_preview_indexes();
     }
 
@@ -4111,8 +5194,13 @@ impl App {
         self.preview.scroll
     }
 
-    fn build_preview_lines(&self, width: usize) -> Vec<Line<'static>> {
+    fn build_preview_lines(
+        &self,
+        width: usize,
+    ) -> (Vec<Line<'static>>, Vec<LineMeta>, Vec<String>, usize) {
         let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut meta: Vec<LineMeta> = Vec::new();
+        let mut logical_plain: Vec<String> = Vec::new();
         let p = &self.preview;
         if let Some(item) = &p.item {
             let is_top_level = item.parent_id.is_empty()
@@ -4124,6 +5212,7 @@ impl App {
                 Style::default().fg(C_FG).add_modifier(Modifier::BOLD),
                 width,
             );
+            pad_meta_other(lines.len(), &mut meta);
             if !is_top_level {
                 let parent_title = self
                     .cache
@@ -4154,6 +5243,7 @@ impl App {
                     Style::default().fg(C_BLUE).add_modifier(Modifier::BOLD),
                     width,
                 );
+                pad_meta_other(lines.len(), &mut meta);
                 push_preview_meta(
                     &mut lines,
                     "全路径",
@@ -4161,6 +5251,7 @@ impl App {
                     Style::default().fg(C_FG),
                     width,
                 );
+                pad_meta_other(lines.len(), &mut meta);
             }
             if !item.last_edited_time.is_empty() {
                 push_preview_meta(
@@ -4170,6 +5261,7 @@ impl App {
                     Style::default().fg(C_FG),
                     width,
                 );
+                pad_meta_other(lines.len(), &mut meta);
             }
             if !item.url.is_empty() {
                 push_preview_meta(
@@ -4179,12 +5271,15 @@ impl App {
                     Style::default().fg(C_BLUE),
                     width,
                 );
+                pad_meta_other(lines.len(), &mut meta);
             }
             lines.push(Line::from(Span::styled(
                 "─".repeat(width),
                 Style::default().fg(C_GRAY),
             )));
+            meta.push(LineMeta::other());
         }
+        let content_start = lines.len();
 
         if p.meta_only {
             if let Some(item) = &p.item {
@@ -4200,31 +5295,55 @@ impl App {
                     &mut tree_lines,
                 );
                 if tree_lines.is_empty() {
-                    lines.push(Line::from(Span::styled(
+                    tree_lines.push(Line::from(Span::styled(
                         "（文件夹为空）",
                         Style::default().fg(C_GRAY),
                     )));
-                } else {
-                    lines.extend(tree_lines);
                 }
+                append_plain_lines(
+                    tree_lines,
+                    &mut lines,
+                    &mut meta,
+                    &mut logical_plain,
+                    BlockKind::Other,
+                );
             }
             lines.push(Line::default());
-            return lines;
+            let id = logical_plain.len();
+            logical_plain.push(String::new());
+            meta.push(LineMeta {
+                source_line: None,
+                logical_line: Some(id),
+                kind: BlockKind::Blank,
+            });
+            return (lines, meta, logical_plain, content_start);
         }
 
         if let Some(err) = &p.error {
-            lines.push(Line::from(Span::styled(
-                format!("预览失败: {}", err),
-                Style::default().fg(C_RED),
-            )));
+            append_plain_lines(
+                vec![Line::from(Span::styled(
+                    format!("预览失败: {}", err),
+                    Style::default().fg(C_RED),
+                ))],
+                &mut lines,
+                &mut meta,
+                &mut logical_plain,
+                BlockKind::Other,
+            );
         }
 
         if p.loading && p.markdown.is_empty() {
-            lines.push(Line::from(Span::styled(
-                format!("{} 加载中…", self.spinner_char()),
-                Style::default().fg(C_YELLOW),
-            )));
-            return lines;
+            append_plain_lines(
+                vec![Line::from(Span::styled(
+                    format!("{} 加载中…", self.spinner_char()),
+                    Style::default().fg(C_YELLOW),
+                ))],
+                &mut lines,
+                &mut meta,
+                &mut logical_plain,
+                BlockKind::Other,
+            );
+            return (lines, meta, logical_plain, content_start);
         }
 
         if p.markdown.is_empty() && p.error.is_none() && !p.loading {
@@ -4233,17 +5352,33 @@ impl App {
             } else {
                 "暂无可预览内容（按 r 重新加载）"
             };
-            lines.push(Line::from(Span::styled(
-                hint.to_string(),
-                Style::default().fg(C_GRAY),
-            )));
-            return lines;
+            append_plain_lines(
+                vec![Line::from(Span::styled(
+                    hint.to_string(),
+                    Style::default().fg(C_GRAY),
+                ))],
+                &mut lines,
+                &mut meta,
+                &mut logical_plain,
+                BlockKind::Other,
+            );
+            return (lines, meta, logical_plain, content_start);
         }
 
         if !p.markdown.is_empty() {
-            lines.extend(render_markdown(&p.markdown, width));
+            let doc = render_markdown_doc(&p.markdown, width);
+            let base = logical_plain.len();
+            for mut m in doc.meta {
+                if let Some(id) = m.logical_line {
+                    m.logical_line = Some(base + id);
+                }
+                meta.push(m);
+            }
+            logical_plain.extend(doc.logical_plain);
+            lines.extend(doc.lines);
         }
-        lines
+        pad_meta_other(lines.len(), &mut meta);
+        (lines, meta, logical_plain, content_start)
     }
 
     fn clear_selection(&mut self) {
@@ -5276,7 +6411,11 @@ impl App {
                 if self.focus != Focus::FullPreview {
                     self.focus = Focus::Preview;
                     self.preview.dirty = true;
-                    self.set_status("预览窗格：Ctrl+p/Esc 返回列表");
+                    self.focus_preview_cursor_from_view();
+                    let rel = (row.saturating_sub(rect.y)) as usize;
+                    let target = self.preview.scroll.saturating_add(rel);
+                    self.set_preview_cursor(target);
+                    self.update_preview_cursor_status();
                 }
                 return;
             }
@@ -5358,6 +6497,8 @@ impl App {
             || self.show_spot
             || self.pending_edit.is_some()
             || self.pending_prefix.is_some()
+            || self.preview.pending_yank.is_some()
+            || self.preview.pending_g
         {
             return;
         }
@@ -5429,6 +6570,14 @@ impl App {
             } else if self.visual_select.is_some() {
                 self.visual_select = None;
                 self.set_status("退出可视选择模式");
+            } else if self.preview.pending_yank.is_some()
+                || self.preview.pending_g
+                || self.preview.count_prefix.is_some()
+            {
+                self.preview.pending_yank = None;
+                self.preview.pending_g = false;
+                self.preview.count_prefix = None;
+                self.set_status("已取消");
             } else {
                 self.should_quit = true;
             }
@@ -5551,6 +6700,7 @@ impl App {
                     self.input = None;
                     self.focus = Focus::Preview;
                     self.preview.dirty = true;
+                    self.focus_preview_cursor_from_view();
                     self.set_status("预览搜索结果 · Esc/Ctrl+p 返回列表");
                     return;
                 }
@@ -5558,6 +6708,7 @@ impl App {
                 if self.preview.item.is_some() {
                     self.focus = Focus::Preview;
                     self.preview.dirty = true;
+                    self.focus_preview_cursor_from_view();
                 }
                 return;
             }
@@ -5731,9 +6882,8 @@ impl App {
                 if self.preview.item.is_some() {
                     self.focus = Focus::Preview;
                     self.preview.dirty = true;
-                    self.set_status(
-                        "预览: j/k 滚动 · PgUp/PgDn 或 Ctrl+f/b 整页 · Ctrl+d/u 半页 · Space 下一页 · b 上一页 · Esc/Ctrl+p 返回列表",
-                    );
+                    self.focus_preview_cursor_from_view();
+                    self.update_preview_cursor_status();
                 } else {
                     self.set_status("当前没有可预览内容");
                 }
@@ -5742,6 +6892,7 @@ impl App {
                 if self.preview.item.is_some() {
                     self.focus = Focus::Preview;
                     self.preview.dirty = true;
+                    self.focus_preview_cursor_from_view();
                     self.start_visual();
                 }
             }
@@ -5785,6 +6936,7 @@ impl App {
 
     fn handle_preview_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         let page = self.preview.view_height.max(1) as i64;
         let half = (page / 2).max(1);
         if self.preview.visual.is_some() {
@@ -5794,14 +6946,31 @@ impl App {
                 }
                 KeyCode::Char('j') | KeyCode::Down => self.move_visual_cursor(1),
                 KeyCode::Char('k') | KeyCode::Up => self.move_visual_cursor(-1),
+                KeyCode::Char('h') | KeyCode::Left => self.move_visual_col(-1),
+                KeyCode::Char('l') | KeyCode::Right => self.move_visual_col(1),
                 KeyCode::Char('d') if ctrl => self.move_visual_cursor(half),
                 KeyCode::Char('u') if ctrl => self.move_visual_cursor(-half),
                 KeyCode::PageDown => self.move_visual_cursor(page),
                 KeyCode::PageUp => self.move_visual_cursor(-page),
-                KeyCode::Char('g') => self.set_visual_cursor(0),
+                KeyCode::Char('0') => self.set_visual_col(0),
+                KeyCode::Char('$') => self.set_visual_col(usize::MAX),
+                KeyCode::Char('g') => {
+                    let start = self.preview_content_bounds().0;
+                    self.set_visual_cursor(start);
+                }
                 KeyCode::Char('G') => {
-                    let last = self.preview.rendered.len().saturating_sub(1);
-                    self.set_visual_cursor(last);
+                    let end = self.preview_content_bounds().1;
+                    self.set_visual_cursor(end);
+                }
+                KeyCode::Char('}') => {
+                    let cur = self.preview.visual.map(|v| v.cursor).unwrap_or(0);
+                    let target = self.next_paragraph_boundary(cur, true);
+                    self.set_visual_cursor(target);
+                }
+                KeyCode::Char('{') => {
+                    let cur = self.preview.visual.map(|v| v.cursor).unwrap_or(0);
+                    let target = self.next_paragraph_boundary(cur, false);
+                    self.set_visual_cursor(target);
                 }
                 KeyCode::Char('y') | KeyCode::Enter => self.copy_visual_selection(),
                 KeyCode::Char('c') => self.copy_visual_selection(),
@@ -5811,10 +6980,57 @@ impl App {
             }
             return;
         }
+
+        if self.preview.pending_yank.is_some() {
+            self.handle_pending_yank_key(key);
+            return;
+        }
+
+        if self.preview.pending_g {
+            self.preview.pending_g = false;
+            match key.code {
+                KeyCode::Char('g') => {
+                    let start = self.preview_content_bounds().0;
+                    self.set_preview_cursor(start);
+                    self.update_preview_cursor_status();
+                }
+                KeyCode::Char('y') => {
+                    self.copy_page_markdown();
+                }
+                KeyCode::Esc => {
+                    self.set_status("已取消 g 前缀");
+                }
+                _ => {
+                    self.set_status("未知 g 前缀（gg 到开头 · gy 复制整页 Markdown）");
+                }
+            }
+            return;
+        }
+
+        if let KeyCode::Char(c) = key.code {
+            if !ctrl && !alt && c.is_ascii_digit() {
+                if c != '0' || self.preview.count_prefix.is_some() {
+                    let d = c.to_digit(10).unwrap_or(0) as usize;
+                    let next = self
+                        .preview
+                        .count_prefix
+                        .unwrap_or(0)
+                        .saturating_mul(10)
+                        .saturating_add(d)
+                        .min(9999);
+                    self.preview.count_prefix = Some(next);
+                    self.set_status(format!("计数: {}", next));
+                    return;
+                }
+            }
+        }
+        let count = self.preview.count_prefix.take();
+
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => self.should_quit = true,
             KeyCode::Char('~') | KeyCode::F(1) => self.show_help = true,
             KeyCode::Esc => {
+                self.set_status("");
                 if !self.preview.search_query.is_empty() {
                     self.preview.search_query.clear();
                     self.preview.search_matches.clear();
@@ -5830,12 +7046,22 @@ impl App {
                 self.preview.dirty = true;
             }
             KeyCode::Char('h') | KeyCode::Left => {
-                if self.focus == Focus::FullPreview {
-                    self.focus = self.full_from;
-                } else {
-                    self.focus = Focus::List;
-                }
-                self.preview.dirty = true;
+                self.move_preview_col(-1);
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.move_preview_col(1);
+            }
+            KeyCode::Char('0') => {
+                self.set_preview_col(0);
+                self.update_preview_cursor_status();
+            }
+            KeyCode::Char('^') => {
+                self.set_preview_col_first_non_space();
+                self.update_preview_cursor_status();
+            }
+            KeyCode::Char('$') => {
+                self.set_preview_col_end();
+                self.update_preview_cursor_status();
             }
             KeyCode::Char('p') if ctrl => {
                 if self.focus == Focus::FullPreview {
@@ -5848,37 +7074,49 @@ impl App {
             }
             KeyCode::Char('F') => self.enter_full_preview(),
             KeyCode::Char('k') if ctrl => self.open_command_palette(),
-            KeyCode::Char('j') | KeyCode::Down => self.scroll_preview(1),
-            KeyCode::Char('k') | KeyCode::Up => self.scroll_preview(-1),
-            KeyCode::Char('J') => self.scroll_preview(5),
-            KeyCode::Char('K') => self.scroll_preview(-5),
-            KeyCode::Char('d') if ctrl => self.scroll_preview(half),
-            KeyCode::Char('u') if ctrl => self.scroll_preview(-half),
-            KeyCode::Char('f') if ctrl => self.scroll_preview(page),
-            KeyCode::Char('b') if ctrl => self.scroll_preview(-page),
-            KeyCode::Char(' ') => self.scroll_preview(page),
-            KeyCode::Char('b') => self.scroll_preview(-page),
-            KeyCode::PageDown => self.scroll_preview(page),
-            KeyCode::PageUp => self.scroll_preview(-page),
+            KeyCode::Char('j') | KeyCode::Down => {
+                let n = count.unwrap_or(1) as i64;
+                self.move_preview_cursor(n);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                let n = count.unwrap_or(1) as i64;
+                self.move_preview_cursor(-n);
+            }
+            KeyCode::Char('J') => self.move_preview_cursor(5),
+            KeyCode::Char('K') => self.move_preview_cursor(-5),
+            KeyCode::Char('d') if ctrl => self.move_preview_cursor(half),
+            KeyCode::Char('u') if ctrl => self.move_preview_cursor(-half),
+            KeyCode::Char('f') if ctrl => self.move_preview_cursor(page),
+            KeyCode::Char('b') if ctrl => self.move_preview_cursor(-page),
+            KeyCode::Char(' ') => self.move_preview_cursor(page),
+            KeyCode::Char('b') => self.move_preview_cursor(-page),
+            KeyCode::PageDown => self.move_preview_cursor(page),
+            KeyCode::PageUp => self.move_preview_cursor(-page),
             KeyCode::Char('g') => {
-                self.preview.scroll = 0;
+                self.preview.pending_g = true;
+                self.set_status("g: gg 到开头 · gy 复制整页 Markdown");
             }
             KeyCode::Char('G') => {
-                self.preview.scroll = self.preview.max_scroll;
+                let (start, end) = self.preview_content_bounds();
+                let target = if let Some(n) = count {
+                    start.saturating_add(n.saturating_sub(1)).min(end)
+                } else {
+                    end
+                };
+                self.set_preview_cursor(target);
+                self.update_preview_cursor_status();
             }
             KeyCode::Char('/') | KeyCode::Char('?') => self.begin_preview_search(),
             KeyCode::Char('n') => self.preview_next_match(false),
             KeyCode::Char('N') => self.preview_next_match(true),
             KeyCode::Char(']') => self.jump_preview_heading(true),
             KeyCode::Char('[') => self.jump_preview_heading(false),
-            KeyCode::Char(c) if ('1'..='9').contains(&c) => {
-                let idx = (c as u8).saturating_sub(b'1') as usize;
-                self.switch_tab(idx);
-            }
             KeyCode::Enter | KeyCode::Char('o') => self.open_links_modal(),
             KeyCode::Char('v') if ctrl => self.start_visual(),
+            KeyCode::Char('V') => self.start_visual_mode(VisualMode::Line),
+            KeyCode::Char('v') => self.start_visual_mode(VisualMode::Char),
+            KeyCode::Char('y') => self.start_yank_operator(count),
             KeyCode::Tab => self.show_spot = !self.show_spot,
-            KeyCode::Char('y') => self.copy_page_markdown(),
             KeyCode::Char('c') => self.copy_page_plain(),
             KeyCode::Char('Y') => self.copy_url(),
             KeyCode::Char('e') => self.request_editor(),

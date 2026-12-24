@@ -42,6 +42,14 @@ pub struct Config {
         skip_serializing_if = "Option::is_none"
     )]
     pub guide_color: Option<String>,
+    /// 预览区普通模式复制格式：rendered（默认，渲染后的纯文本）/ markdown（原始 Markdown）
+    #[serde(
+        default,
+        alias = "copy_mode",
+        alias = "preview_copy",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub preview_copy_mode: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +108,16 @@ impl GuideStyle {
 pub struct GuideConfig {
     pub style: GuideStyle,
     pub color: (u8, u8, u8),
+}
+
+pub fn resolve_preview_copy_raw(cfg: &Config) -> bool {
+    matches!(
+        cfg.preview_copy_mode
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("markdown") | Some("raw") | Some("source") | Some("md")
+    )
 }
 
 pub fn resolve_guide(cfg: &Config) -> GuideConfig {

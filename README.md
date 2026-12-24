@@ -64,7 +64,8 @@ flowus --pick-on-enter --result-file /tmp/selection.json
   "editor": "vim",
   "layout_ratio": "1:4:3",
   "guide_style": "box",
-  "guide_color": "gray"
+  "guide_color": "gray",
+  "preview_copy_mode": "rendered"
 }
 ```
 
@@ -77,6 +78,7 @@ flowus --pick-on-enter --result-file /tmp/selection.json
 | `layout_ratio` | 三栏宽度比例，默认 `"1:4:3"`；兼容别名 `ratio` / `window_ratio` / `column_ratio` |
 | `guide_style` | 第三窗格文件夹树参考线样式：`box` / `ascii` / `double` / `rounded` / `heavy` / `compact` |
 | `guide_color` | 参考线颜色：颜色名或 `#RRGGBB` / `#RGB` |
+| `preview_copy_mode` | 预览区普通模式 `y` 的复制格式：`rendered`（默认，渲染后的纯文本）/ `markdown`（原始 Markdown） |
 
 Token 读取优先级：`--token` > 环境变量 `FLOWUS_TOKEN` > 配置文件。
 
@@ -136,7 +138,26 @@ flowus check --json          # 输出 JSON
 | `~` / `F1` | 帮助 |
 | `q` / `Q` | 退出 |
 
-预览窗格内支持 `PageUp/PageDown`、`Ctrl+f/b`、`Ctrl+d/u`、`Space/b`、`g/G`、`/` 页内搜索、`n/N`、`[`/`]` 标题跳转、`Enter/o` 链接列表、鼠标点击 URL 直接打开。
+预览窗格内支持 `PageUp/PageDown`、`Ctrl+f/b`、`Ctrl+d/u`、`Space/b`、`/` 页内搜索、`n/N`、`[`/`]` 标题跳转、`Enter/o` 链接列表、鼠标点击 URL 直接打开。
+
+预览窗格普通模式（`Ctrl+p` 聚焦）：
+
+| 键 | 作用 |
+|---|---|
+| `j/k`、`gg/G`、计数 | 移动光标行（如 `3j`、`12G`） |
+| `h/l`、`0/^/$` | 移动字符光标 / 行首、首个非空、行尾 |
+| `yy` / `yj` / `yk` | 复制当前行 / 当前行到下/上一行 |
+| `yG` / `ygg` | 复制到文末 / 文首 |
+| `y}` / `y{` | 复制到下一段 / 上一段 |
+| `yip` / `yap` | 复制段落（不含 / 含尾部空行） |
+| `yic` / `yac` | 复制代码块内容（内 / 含围栏；围栏在 `preview_copy_mode=markdown` 时保留） |
+| `yis` / `yas` | 复制标题小节（不含 / 含标题） |
+| `yil` / `yal` | 复制列表项（自身 / 整项子树） |
+| `yiw` / `yaw` | 复制当前单词（不含 / 含尾部空格） |
+| `v` | 字符可视选择，`h/j/k/l`、`0/$` 调整，`y` 复制 |
+| `V` / `Ctrl+v` | 行可视选择，`j/k` 调整，`y` 复制 |
+| `gy` | 复制整页 Markdown（原预览区 `y`） |
+| `g` 前缀 | `gg` 到正文开头 · `gy` 复制整页 Markdown |
 
 ### 搜索
 
@@ -159,7 +180,7 @@ flowus check --json          # 输出 JSON
 | `Space` | 选择当前项并下移 |
 | `v` / `V` | 可视选择（选择/取消） |
 | `Ctrl+a` / `Ctrl+r` | 全选 / 反选 |
-| `y` | 导出选中项到本地并复制路径到剪贴板 |
+| `y` | 列表焦点：导出选中项到本地并复制路径；预览焦点：进入普通模式 yank 操作符 |
 | `x` | 剪切选中项（`✂` 标记） |
 | `p` / `P` | 移动到当前目录 |
 | `Y` / `X` | 取消选择/剪切 |
@@ -179,7 +200,7 @@ flowus check --json          # 输出 JSON
 | `C` | 远程/本地比对与三方合并 |
 | `,` 前缀 | 按自然名称/更新时间排序 |
 | `g` 前缀 | `gh` 返回顶层 |
-| 标签页 | `tt` 新建、`tc` 关闭、`[`/`]` 切换、`1-9` 直达、`{`/`}` 交换位置 |
+| 标签页 | `tt` 新建、`tc` 关闭、`[`/`]` 切换、`1-9` 直达（列表焦点）、`{`/`}` 交换位置 |
 
 删除操作（`d/D`）不支持；支持移动（`x` 剪切 → 目标目录 `p`）。
 

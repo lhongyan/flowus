@@ -556,6 +556,7 @@ fn main() {
                         layout_ratio: cfg.layout_ratio,
                         guide_style: cfg.guide_style,
                         guide_color: cfg.guide_color,
+                        preview_copy_mode: cfg.preview_copy_mode,
                     };
                     match save_config(&new_cfg) {
                         Ok(path) => println!("Token 已保存到 {} (权限 600)", path.display()),
